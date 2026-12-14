@@ -1,0 +1,27 @@
+%YAML 1.1
+%TAG !u! tag:yousandi.cn,2023:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 3cd1c2265f656ef48b188371d1cca69e, type: 3}
+  m_Name: RuleSet_high
+  m_EditorClassIdentifier: 
+  id: high
+  displayName: "\u9AD8\u500D\u8840\u6218"
+  allowChi: 0
+  needDingque: 1
+  exchangeThree: 0
+  laiziCount: 0
+  multiHu: 0
+  sevenPairsAllowed: 1
+  baseScore: 10000
+  maxMultiplier: 500
+  serviceFeePercent: 5
+  discardSeconds: 15
+  claimSeconds: 12

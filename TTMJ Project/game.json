@@ -1,0 +1,8 @@
+{
+  "deviceOrientation": "landscape",
+  "menuButtonStyle": "dark",
+  "enableIOSHighPerformanceModePlus": false,
+  "graphicsDeviceType": [
+    "OpenGLES3"
+  ]
+}

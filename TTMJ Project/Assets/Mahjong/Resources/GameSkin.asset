@@ -1,0 +1,20 @@
+%YAML 1.1
+%TAG !u! tag:yousandi.cn,2023:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 2e8d037100baa8945b097e4e8d20fc4b, type: 3}
+  m_Name: GameSkin
+  m_EditorClassIdentifier: 
+  background: {fileID: 21300000, guid: 633e3c7b9a3a8e3418e15f615f335f36, type: 3}
+  tableCloth: {fileID: 21300000, guid: b50d658d379661f41a436f119e3d5f19, type: 3}
+  resultPanel: {fileID: 21300000, guid: 7190f33a1813e624094c4822f5af45d4, type: 3}
+  huEffect: {fileID: 21300000, guid: 40acb0e53bcc1ca4b8a2b3d4079b21b4, type: 3}
+  avatarFrame: {fileID: 21300000, guid: 2153ddf16edbdfe4da5e4e50dd84754e, type: 3}
+  centerEmblem: {fileID: 21300000, guid: 485291d302391694fb462ad1f254f90a, type: 3}

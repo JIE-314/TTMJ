@@ -1,0 +1,3000 @@
+// ============================================================
+// File: AI/MahjongAI.cs
+// ============================================================
+// MahjongAI.cs —— 电脑玩家：出牌、吃碰杠、听牌倾向
+// 难度 1-3：1=保守（优先安全牌/字牌），3=进攻（优先向听与剩余张数）
+
+using System;
+using System.Collections.Generic;
+
+namespace TTMJ.AI
+{
+    using TTMJ.Core;
+
+    public static class MahjongAI
+    {
+        /// <summary>选一张要打出的牌（返回 tileId）</summary>
+        public static int ChooseDiscard(HandData hand, byte[] visible, int difficulty = 2, TileSuit? missSuit = null)
+        {
+            var candidates = new List<int>();
+            for (int c = 0; c < 34; c++) if (hand.CountOf(c) > 0) candidates.Add(c);
+            if (candidates.Count == 0) return -1;
+
+            int bestCode = candidates[0];
+            float bestScore = float.MaxValue;
+
+            foreach (var code in candidates)
+            {
+                // 定缺的牌必须先打
+                if (missSuit.HasValue && !IsHonorCode(code) && code / 9 == (int)missSuit.Value)
+                    return PickOne(hand, code);
+
+                var temp = hand.SnapshotCounts();
+                temp[code]--;
+                int shanten = TingCalculator.Shanten(temp, hand.Melds.Count);
+
+                float score = shanten * 100f;
+                // 孤张字牌更该丢
+                if (IsHonorCode(code) && hand.CountOf(code) == 1) score -= 8f;
+                // 边张 1/9 次之
+                int rank = code < 27 ? code % 9 : -1;
+                if (rank == 0 || rank == 8) score -= 3f;
+                // 已现越多越安全（进攻难度下权重降低）
+                float safety = visible != null ? visible[code] * 0.6f : 0f;
+                score -= safety * (difficulty == 1 ? 2.0f : difficulty == 2 ? 1.0f : 0.2f);
+                // 剩余张数多，留作搭子
+                int left = 4 - hand.CountOf(code) - (visible != null ? visible[code] : 0);
+                score -= left * 0.4f * difficulty;
+
+                if (score < bestScore) { bestScore = score; bestCode = code; }
+            }
+            return PickOne(hand, bestCode);
+        }
+
+        static int PickOne(HandData hand, int code)
+        {
+            for (int i = 0; i < hand.TileIds.Count; i++)
+                if (hand.TileIds[i] / 4 == code) return hand.TileIds[i];
+            return -1;
+        }
+
+        static bool IsHonorCode(int code) => code >= 27;
+
+        /// <summary>碰：有对子且碰后不破坏唯一将牌时优先；简单版按难度阈值决定</summary>
+        public static bool ShouldPeng(HandData hand, int code, int difficulty = 2)
+        {
+            if (hand.CountOf(code) < 2) return false;
+            if (difficulty == 1) return false;          // 保守不打乱牌型
+            var temp = hand.SnapshotCounts();
+            temp[code] -= 2;
+            int before = TingCalculator.Shanten(hand.SnapshotCounts(), hand.Melds.Count);
+            int after = TingCalculator.Shanten(temp, hand.Melds.Count + 1);
+            return after <= before;
+        }
+
+        /// <summary>杠：能杠就杠（杠有补牌收益），血流玩法下更积极</summary>
+        public static bool ShouldGang(HandData hand, int code) => hand.CountOf(code) >= 3;
+
+        /// <summary>胡：永远胡（血战只能胡一次，血流可继续）</summary>
+        public static bool ShouldHu() => true;
+    }
+}
+// ============================================================
+// File: Config/RuleSetAsset.cs
+// ============================================================
+// RuleSetAsset.cs —— RuleConfig 的 Unity 资产壳，策划可在 Inspector 里配
+using UnityEngine;
+using TTMJ.Core;
+
+namespace TTMJ.Config
+{
+    [CreateAssetMenu(fileName = "RuleSet", menuName = "TTMJ/RuleSet 玩法配置")]
+    public class RuleSetAsset : ScriptableObject
+    {
+        [Header("标识")]
+        public string id = "blood";
+        public string displayName = "血战到底";
+
+        [Header("玩法开关")]
+        public bool allowChi = false;
+        public bool needDingque = true;
+        public bool exchangeThree = false;
+        [Range(0, 8)] public int laiziCount = 0;
+        public bool multiHu = false;
+        public bool sevenPairsAllowed = true;
+
+        [Header("经济")]
+        public int baseScore = 3000;
+        public int maxMultiplier = 300;
+        [Range(0, 30)] public int serviceFeePercent = 5;
+
+        [Header("时间")]
+        public float discardSeconds = 15f;
+        public float claimSeconds = 12f;
+
+        public RuleConfig ToConfig()
+        {
+            return new RuleConfig
+            {
+                Id = id,
+                DisplayName = displayName,
+                AllowChi = allowChi,
+                NeedDingque = needDingque,
+                ExchangeThree = exchangeThree,
+                LaiziCount = laiziCount,
+                MultiHu = multiHu,
+                SevenPairsAllowed = sevenPairsAllowed,
+                BaseScore = baseScore,
+                MaxMultiplier = maxMultiplier,
+                ServiceFeePercent = serviceFeePercent,
+                DiscardSeconds = discardSeconds,
+                ClaimSeconds = claimSeconds
+            };
+        }
+    }
+}
+// ============================================================
+// File: Core/LaiziResolver.cs
+// ============================================================
+// LaiziResolver.cs —— 癞子（红中血流）扩展：把 N 张癞子当万能牌参与胡判与听牌
+// 思路：先把癞子从计数里摘出来，用 wild 数量参与 DFS 拆解，而不是把红中硬塞成某一张牌
+
+using System;
+using System.Collections.Generic;
+
+namespace TTMJ.Core
+{
+    public static class LaiziResolver
+    {
+        /// <summary>带癞子的胡牌判定。laiziCode 通常是 31（中）</summary>
+        public static bool CanHu(byte[] hand, int laiziCode, bool allowSevenPairs = true)
+        {
+            int wild = hand[laiziCode];
+            if (wild == 0) return HuChecker.CanHu(hand, allowSevenPairs);
+
+            var h = new byte[34];
+            Buffer.BlockCopy(hand, 0, h, 0, 34);
+            h[laiziCode] = 0;
+
+            int total = 0;
+            for (int i = 0; i < 34; i++) total += h[i];
+            int real = total + wild;
+            if (real % 3 != 2) return false;
+
+            if (allowSevenPairs && SevenPairs(h, wild)) return true;
+
+            // 枚举将牌：用 2 张实牌 / 1 实 + 1 癞 / 2 癞
+            for (int p = 0; p < 34; p++)
+            {
+                if (h[p] >= 2)
+                {
+                    h[p] -= 2;
+                    bool ok = Split(h, 0, wild);
+                    h[p] += 2;
+                    if (ok) return true;
+                }
+                else if (h[p] == 1 && wild >= 1)
+                {
+                    h[p] = 0;
+                    bool ok = Split(h, 0, wild - 1);
+                    h[p] = 1;
+                    if (ok) return true;
+                }
+            }
+            if (wild >= 2)
+            {
+                bool ok = Split(h, 0, wild - 2);   // 两张癞子做将
+                if (ok) return true;
+            }
+            return false;
+        }
+
+        /// <summary>13 张（含癞子）→ 听口</summary>
+        public static List<int> GetTing(byte[] hand, int laiziCode, bool allowSevenPairs = true)
+        {
+            var outs = new List<int>(8);
+            int total = 0;
+            for (int i = 0; i < 34; i++) total += hand[i];
+            if (total % 3 != 1) return outs;
+
+            for (int c = 0; c < 34; c++)
+            {
+                if (hand[c] >= 4) continue;
+                hand[c]++;
+                if (CanHu(hand, laiziCode, allowSevenPairs)) outs.Add(c);
+                hand[c]--;
+            }
+            return outs;
+        }
+
+        static bool Split(byte[] h, int start, int wild)
+        {
+            while (start < 34 && h[start] == 0) start++;
+            if (start >= 34) return wild % 3 == 0;   // 剩下癞子只能 3 张一组
+
+            // 刻子：用 k 张实牌 + (3-k) 张癞子
+            int maxTake = Math.Min(3, (int)h[start]);
+            for (int take = maxTake; take >= 0; take--)
+            {
+                int need = 3 - take;
+                if (wild < need) continue;
+                h[start] -= (byte)take;
+                bool ok = Split(h, start, wild - need);
+                h[start] += (byte)take;
+                if (ok) return true;
+            }
+
+            // 顺子（仅数牌）：三位里哪些用实牌，其余用癞子
+            if (start < 27 && start % 9 <= 6)
+            {
+                for (int mask = 0; mask < 8; mask++)
+                {
+                    int cost = 0;
+                    bool feasible = true;
+                    for (int k = 0; k < 3; k++)
+                    {
+                        bool useReal = ((mask >> k) & 1) == 1;
+                        if (useReal) { if (h[start + k] == 0) { feasible = false; break; } }
+                        else cost++;
+                    }
+                    if (!feasible || cost > wild) continue;
+                    for (int k = 0; k < 3; k++)
+                        if (((mask >> k) & 1) == 1) h[start + k]--;
+                    bool ok = Split(h, start, wild - cost);
+                    for (int k = 0; k < 3; k++)
+                        if (((mask >> k) & 1) == 1) h[start + k]++;
+                    if (ok) return true;
+                }
+            }
+
+            // 跳过这张（留作后续顺子的中间张）
+            h[start]--;
+            bool skipped = Split(h, start, wild);
+            h[start]++;
+            return skipped;
+        }
+
+        static bool SevenPairs(byte[] h, int wild)
+        {
+            int pairs = 0, singles = 0, total = 0;
+            for (int i = 0; i < 34; i++)
+            {
+                total += h[i];
+                pairs += h[i] / 2;
+                singles += h[i] % 2;
+            }
+            if (total + wild != 14) return false;
+            for (int x = 0; x <= Math.Min(singles, wild); x++)   // 用 x 张癞子配单张
+            {
+                int rest = wild - x;
+                if (rest % 2 != 0) continue;
+                if (pairs + x + rest / 2 == 7) return true;
+            }
+            return false;
+        }
+    }
+}
+// ============================================================
+// File: Core/MahjongMatch.cs
+// ============================================================
+// MahjongMatch.cs —— 对局状态机（纯 C#）
+// Init → Deal → (Exchange) → (Dingque) → Draw/Discard ⇄ Claim → Hu → Settle
+
+using System;
+using System.Collections.Generic;
+using TTMJ.AI;
+
+namespace TTMJ.Core
+{
+    public enum MatchState : byte
+    {
+        Init, Deal, Exchange, Dingque, Draw, Discard, Claim, Hu, Settle, End
+    }
+
+    public class MahjongMatch
+    {
+        public RuleConfig Rule { get; private set; }
+        public readonly TileWall Wall = new TileWall();
+        public readonly HandData[] Hands = new HandData[4];
+        public readonly List<int>[] Rivers = new List<int>[4];
+        public readonly int[] Scores = new int[4];
+
+        public MatchState State { get; private set; } = MatchState.Init;
+        public int CurrentSeat { get; private set; }
+        public int DealerSeat { get; private set; }
+        public float Timer { get; private set; }
+        public int PendingTile { get; private set; } = -1;   // 刚打出的牌
+        public int PendingFrom { get; private set; } = -1;
+        public int WallRemaining => Wall.Remaining;
+
+        public event Action<MatchState, MatchState> StateChanged;
+        public event Action<int, int> TileDrawn;      // seat, tileId
+        public event Action<int, int> TileDiscarded;  // seat, tileId
+        public event Action<int, List<FanItem>> HuDeclared;
+        public event Action Settled;
+
+        int _dingqueDone;
+        int _chan = -1; // 上一手点炮者（用于结算）
+
+        public void Start(RuleConfig rule, int seed, int dealerSeat = 0)
+        {
+            Rule = rule;
+            DealerSeat = CurrentSeat = dealerSeat;
+            _dingqueDone = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                Hands[i] = new HandData();
+                Rivers[i] = new List<int>(32);
+                Scores[i] = 0;
+            }
+            Wall.Build(seed);
+            Enter(MatchState.Deal);
+        }
+
+        /* ---------------- 主流程 ---------------- */
+
+        void Enter(MatchState next)
+        {
+            MatchState prev = State;
+            State = next;
+            Timer = 0f;
+            StateChanged?.Invoke(prev, next);
+
+            switch (next)
+            {
+                case MatchState.Deal: Deal(); break;
+                case MatchState.Exchange:
+                    if (!Rule.ExchangeThree) Enter(Rule.NeedDingque ? MatchState.Dingque : MatchState.Discard);
+                    break;
+                case MatchState.Dingque:
+                    if (!Rule.NeedDingque) BeginFirstTurn();
+                    break;
+            }
+        }
+
+        void Deal()
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                int seat = (DealerSeat + i) % 4;
+                int count = seat == DealerSeat ? 14 : 13;
+                for (int k = 0; k < count; k++)
+                {
+                    int id = Wall.Draw();
+                    if (id < 0) { Enter(MatchState.Settle); return; }
+                    Hands[seat].Add(id);
+                }
+                Hands[seat].Sort();
+            }
+            if (Rule.ExchangeThree) Enter(MatchState.Exchange);
+            else if (Rule.NeedDingque) Enter(MatchState.Dingque);
+            else BeginFirstTurn();
+        }
+
+        void BeginFirstTurn()
+        {
+            // 庄家起手 14 张，直接进入出牌
+            Enter(MatchState.Discard);
+        }
+
+        public void Tick(float dt)
+        {
+            if (State != MatchState.Discard && State != MatchState.Claim) return;
+            Timer += dt;
+
+            if (State == MatchState.Discard && Timer >= Rule.DiscardSeconds && Rule.AutoHostAfterTimeout)
+            {
+                int tile = MahjongAI.ChooseDiscard(Hands[CurrentSeat], VisibleCounts(), 1);
+                Discard(CurrentSeat, tile);
+            }
+            if (State == MatchState.Claim && Timer >= Rule.ClaimSeconds)
+                ResolveClaim();
+        }
+
+        /* ---------------- 出牌 ---------------- */
+
+        public bool Discard(int seat, int tileId)
+        {
+            if (State != MatchState.Discard) return false;
+            if (seat != CurrentSeat) return false;
+            if (!Hands[seat].Remove(tileId)) return false;
+
+            Rivers[seat].Add(tileId);
+            PendingTile = tileId;
+            PendingFrom = seat;
+            TileDiscarded?.Invoke(seat, tileId);
+
+            int code = tileId / 4;
+            if (CanHuFrom(seat, code)) { Enter(MatchState.Claim); return true; }
+            if (CanPengFrom(seat, code) || CanGangFrom(seat, code)) { Enter(MatchState.Claim); return true; }
+
+            NextTurn();
+            return true;
+        }
+
+        void NextTurn()
+        {
+            PendingTile = -1;
+            PendingFrom = -1;
+            CurrentSeat = (CurrentSeat + 1) % 4;
+            DrawFor(CurrentSeat);
+        }
+
+        public void DrawFor(int seat)
+        {
+            int id = Wall.Draw();
+            if (id < 0) { Enter(MatchState.Settle); return; }
+            Hands[seat].Add(id);
+            Hands[seat].Sort();
+            TileDrawn?.Invoke(seat, id);
+            Enter(MatchState.Discard);
+        }
+
+        /* ---------------- 定缺 / 换三张 ---------------- */
+
+        public void SetDingque(int seat, TileSuit suit)
+        {
+            Hands[seat].MissSuit = suit;
+            Hands[seat].HasDingque = true;
+            _dingqueDone++;
+            if (_dingqueDone >= 4)
+            {
+                _dingqueDone = 0;
+                BeginFirstTurn();
+            }
+        }
+
+        public void AutoDingque()
+        {
+            for (int s = 0; s < 4; s++)
+            {
+                int[] suitCount = new int[3];
+                for (int c = 0; c < 27; c++) suitCount[c / 9] += Hands[s].Counts[c];
+                int min = 0;
+                for (int i = 1; i < 3; i++) if (suitCount[i] < suitCount[min]) min = i;
+                SetDingque(s, (TileSuit)min);
+            }
+        }
+
+        public void ConfirmExchange(int seat, int[] threeIds)
+        {
+            // 骨架：取三张同花色 → 交给服务端按方向交换
+            // 实现时按座位成对交换：0↔2、1↔3（逆时针）
+            // 这里仅做合法性校验示例
+            if (threeIds == null || threeIds.Length != 3) return;
+            int suit = threeIds[0] / 9;
+            foreach (var id in threeIds) if (id / 9 != suit) return;
+        }
+
+        /* ---------------- 可操作性判定 ---------------- */
+
+        public bool CanPengFrom(int fromSeat, int code)
+        {
+            for (int i = 1; i <= 3; i++)
+                if (Hands[(fromSeat + i) % 4].CountOf(code) >= 2) return true;
+            return false;
+        }
+
+        public bool CanPeng(int seat, int code) => Hands[seat].CountOf(code) >= 2;
+        public bool CanGang(int seat, int code) => Hands[seat].CountOf(code) >= 3;
+
+        public bool CanGangFrom(int fromSeat, int code)
+        {
+            for (int i = 1; i <= 3; i++)
+                if (Hands[(fromSeat + i) % 4].CountOf(code) >= 3) return true;
+            return false;
+        }
+
+        public bool CanHuFrom(int fromSeat, int code)
+        {
+            for (int i = 1; i <= 3; i++)
+            {
+                int seat = (fromSeat + i) % 4;
+                var hand = Hands[seat];
+                if (hand.CountOf(code) >= 4) continue;
+                hand.Counts[code]++;
+                bool ok = HuChecker.CanHu(hand.Counts, Rule.SevenPairsAllowed);
+                hand.Counts[code]--;
+                if (ok) return true;
+            }
+            return false;
+        }
+
+        /* ---------------- 领牌 / 过 ---------------- */
+
+        public bool ClaimHu(int seat)
+        {
+            if (State != MatchState.Claim || PendingTile < 0) return false;
+            int code = PendingTile / 4;
+            var hand = Hands[seat];
+            if (hand.CountOf(code) >= 4) return false;
+            hand.Counts[code]++;
+            bool ok = HuChecker.CanHu(hand.Counts, Rule.SevenPairsAllowed);
+            if (!ok) { hand.Counts[code]--; return false; }
+
+            _chan = PendingFrom;
+            var fans = FanCalculator.Calculate(hand.Counts, hand.Melds, selfDraw: false, gangKai: false, haiDi: Wall.Remaining == 0, menQing: hand.Melds.Count == 0);
+            hand.Counts[code]--;
+            HuDeclared?.Invoke(seat, fans);
+            Enter(MatchState.Hu);
+            return true;
+        }
+
+        public bool ClaimPeng(int seat)
+        {
+            if (State != MatchState.Claim || PendingTile < 0) return false;
+            int code = PendingTile / 4;
+            var hand = Hands[seat];
+            if (hand.CountOf(code) < 2) return false;
+
+            var picked = new List<int>(3) { PendingTile };
+            for (int k = 0; k < 2; k++)
+            {
+                int id = -1;
+                for (int i = 0; i < hand.TileIds.Count; i++)
+                    if (hand.TileIds[i] / 4 == code) { id = hand.TileIds[i]; break; }
+                if (id < 0) return false;
+                hand.Remove(id);
+                picked.Add(id);
+            }
+            hand.AddMeld(new Meld(MeldType.Peng, picked.ToArray(), PendingFrom));
+            Rivers[PendingFrom].RemoveAt(Rivers[PendingFrom].Count - 1);
+            CurrentSeat = seat;
+            PendingTile = -1;
+            Enter(MatchState.Discard);
+            return true;
+        }
+
+        public bool ClaimGang(int seat)
+        {
+            if (State != MatchState.Claim || PendingTile < 0) return false;
+            int code = PendingTile / 4;
+            var hand = Hands[seat];
+            if (hand.CountOf(code) < 3) return false;
+
+            var picked = new List<int>(4) { PendingTile };
+            for (int k = 0; k < 3; k++)
+            {
+                int id = -1;
+                for (int i = 0; i < hand.TileIds.Count; i++)
+                    if (hand.TileIds[i] / 4 == code) { id = hand.TileIds[i]; break; }
+                if (id < 0) return false;
+                hand.Remove(id);
+                picked.Add(id);
+            }
+            hand.AddMeld(new Meld(MeldType.Gang, picked.ToArray(), PendingFrom));
+            Rivers[PendingFrom].RemoveAt(Rivers[PendingFrom].Count - 1);
+            CurrentSeat = seat;
+            PendingTile = -1;
+            int id2 = Wall.DrawFromTail();
+            if (id2 >= 0) { hand.Add(id2); TileDrawn?.Invoke(seat, id2); }
+            Enter(MatchState.Discard);
+            return true;
+        }
+
+        public void ResolveClaim()
+        {
+            PendingTile = -1;
+            PendingFrom = -1;
+            NextTurn();
+        }
+
+        /* ---------------- 结算 ---------------- */
+
+        public void SettleHu(int winnerSeat, int totalFan)
+        {
+            int baseScore = Rule.BaseScore;
+            int multiplier = Math.Max(1, totalFan);
+            if (multiplier > Rule.MaxMultiplier) multiplier = Rule.MaxMultiplier;
+            int gain = baseScore * multiplier;
+
+            if (_chan < 0)
+            {
+                for (int i = 0; i < 4; i++) if (i != winnerSeat) Scores[i] -= gain / 3;
+                Scores[winnerSeat] += gain;
+            }
+            else
+            {
+                Scores[_chan] -= gain;
+                Scores[winnerSeat] += gain;
+            }
+            Enter(MatchState.Settle);
+            Settled?.Invoke();
+        }
+
+        /// <summary>已现牌（牌河 + 副露），用于 AI 与听牌剩余张数；不含自己手牌</summary>
+        public byte[] VisibleCounts()
+        {
+            var v = new byte[34];
+            for (int s = 0; s < 4; s++)
+            {
+                foreach (var id in Rivers[s]) v[id / 4]++;
+                foreach (var m in Hands[s].Melds)
+                    foreach (var id in m.Ids) v[id / 4]++;
+            }
+            return v;
+        }
+    }
+}
+// ============================================================
+// File: Core/MahjongRules.cs
+// ============================================================
+// MahjongRules.cs —— 胡牌判定 / 听牌与向听 / 番型计算
+// 全部为静态方法，输入的 byte[34] 为「暗手计数」，副露不参与 CanHu（每副露本身就等于一个面子）
+
+using System;
+using System.Collections.Generic;
+
+namespace TTMJ.Core
+{
+    public static class HuChecker
+    {
+        /// <summary>3n+2 判定，含七对与十三幺</summary>
+        public static bool CanHu(byte[] hand, bool allowSevenPairs = true)
+        {
+            int total = 0;
+            for (int i = 0; i < 34; i++) total += hand[i];
+            if (total % 3 != 2) return false;
+
+            if (allowSevenPairs && IsSevenPairs(hand, total)) return true;
+            if (IsThirteenOrphans(hand, total)) return true;
+
+            for (int p = 0; p < 34; p++)
+            {
+                if (hand[p] < 2) continue;
+                hand[p] -= 2;                        // 枚举将牌
+                bool ok = Split(hand, 0);            // 拆剩下的 3n
+                hand[p] += 2;
+                if (ok) return true;
+            }
+            return false;
+        }
+
+        static bool Split(byte[] h, int start)
+        {
+            while (start < 34 && h[start] == 0) start++;
+            if (start == 34) return true;
+
+            if (h[start] >= 3)                        // 刻子
+            {
+                h[start] -= 3;
+                bool ok = Split(h, start);
+                h[start] += 3;
+                if (ok) return true;
+            }
+
+            if (start < 27 && start % 9 <= 6 && h[start + 1] > 0 && h[start + 2] > 0) // 顺子（仅数牌）
+            {
+                h[start]--; h[start + 1]--; h[start + 2]--;
+                bool ok = Split(h, start);
+                h[start]++; h[start + 1]++; h[start + 2]++;
+                if (ok) return true;
+            }
+            return false;
+        }
+
+        static bool IsSevenPairs(byte[] h, int total)
+        {
+            if (total != 14) return false;
+            int pairs = 0;
+            for (int i = 0; i < 34; i++)
+            {
+                if (h[i] % 2 != 0) return false;
+                pairs += h[i] / 2;
+            }
+            return pairs == 7;   // 4 张按 2 对计（多数血流/血战规则允许）
+        }
+
+        static readonly int[] OrphanCodes = { 0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33 };
+
+        static bool IsThirteenOrphans(byte[] h, int total)
+        {
+            if (total != 14) return false;
+            int kinds = 0, duplicates = 0;
+            foreach (var c in OrphanCodes)
+            {
+                if (h[c] == 0) return false;
+                kinds++;
+                duplicates += h[c] - 1;
+            }
+            for (int i = 0; i < 34; i++)
+                if (Array.IndexOf(OrphanCodes, i) < 0 && h[i] > 0) return false;
+            return kinds == 13 && duplicates == 1;
+        }
+    }
+
+    public static class TingCalculator
+    {
+        /// <summary>13 张暗手 → 所有听口（code 列表）；不含剩余张数过滤</summary>
+        public static List<int> GetTing(byte[] hand, bool allowSevenPairs = true)
+        {
+            var outs = new List<int>(8);
+            int total = 0;
+            for (int i = 0; i < 34; i++) total += hand[i];
+            if (total % 3 != 1) return outs;
+
+            for (int c = 0; c < 34; c++)
+            {
+                if (hand[c] >= 4) continue;
+                hand[c]++;
+                if (HuChecker.CanHu(hand, allowSevenPairs)) outs.Add(c);
+                hand[c]--;
+            }
+            return outs;
+        }
+
+        /// <summary>听口转剩余张数：4 - 自己 - 已现（牌河 + 副露）</summary>
+        public static Dictionary<int, int> GetTingWithRemaining(byte[] hand, byte[] visible)
+        {
+            var map = new Dictionary<int, int>();
+            foreach (var code in GetTing(hand))
+            {
+                int left = 4 - hand[code] - visible[code];
+                if (left > 0) map[code] = left;
+            }
+            return map;
+        }
+
+        /// <summary>标准型向听数（七对取较优），供 AI 使用</summary>
+        public static int Shanten(byte[] hand, int meldCount = 0)
+        {
+            int best = 8;
+            // 七对
+            int pairs = 0;
+            for (int i = 0; i < 34; i++) if (hand[i] >= 2) pairs++;
+            int sp = 6 - pairs;
+            if (sp < best) best = sp;
+
+            Search(hand, 0, meldCount, 0, false, ref best);
+            return best;
+        }
+
+        static void Search(byte[] h, int i, int melds, int partials, bool hasPair, ref int best)
+        {
+            while (i < 34 && h[i] == 0) i++;
+            if (i >= 34)
+            {
+                int sh = 8 - 2 * melds - partials - (hasPair ? 1 : 0);
+                if (sh < best) best = sh;
+                return;
+            }
+            if (melds + partials >= 4 && hasPair)
+            {
+                int sh = 8 - 2 * melds - partials - 1;
+                if (sh < best) best = sh;
+            }
+
+            // 刻子
+            if (h[i] >= 3)
+            {
+                h[i] -= 3;
+                Search(h, i, melds + 1, partials, hasPair, ref best);
+                h[i] += 3;
+            }
+            // 顺子
+            if (i < 27 && i % 9 <= 6 && h[i + 1] > 0 && h[i + 2] > 0)
+            {
+                h[i]--; h[i + 1]--; h[i + 2]--;
+                Search(h, i, melds + 1, partials, hasPair, ref best);
+                h[i]++; h[i + 1]++; h[i + 2]++;
+            }
+            // 对子（将牌 / 搭子）
+            if (h[i] >= 2)
+            {
+                h[i] -= 2;
+                if (!hasPair) Search(h, i, melds, partials, true, ref best);
+                else Search(h, i, melds, partials + 1, true, ref best);
+                h[i] += 2;
+            }
+            // 两面 / 嵌张
+            if (i < 27 && i % 9 <= 7 && h[i + 1] > 0)
+            {
+                h[i]--; h[i + 1]--;
+                Search(h, i, melds, partials + 1, hasPair, ref best);
+                h[i]++; h[i + 1]++;
+            }
+            if (i < 27 && i % 9 <= 6 && h[i + 2] > 0)
+            {
+                h[i]--; h[i + 2]--;
+                Search(h, i, melds, partials + 1, hasPair, ref best);
+                h[i]++; h[i + 2]++;
+            }
+            // 跳过
+            h[i]--;
+            Search(h, i, melds, partials, hasPair, ref best);
+            h[i]++;
+        }
+    }
+
+    public struct FanItem
+    {
+        public string Name;
+        public int Fan;
+        public bool IsMultiplier;
+        public FanItem(string name, int fan, bool isMultiplier = false)
+        {
+            Name = name; Fan = fan; IsMultiplier = isMultiplier;
+        }
+    }
+
+    public static class FanCalculator
+    {
+        /// <summary>计算番型明细；hand 为暗手计数，melds 为副露</summary>
+        public static List<FanItem> Calculate(byte[] hand, List<Meld> melds,
+            bool selfDraw, bool gangKai, bool haiDi, bool menQing)
+        {
+            var list = new List<FanItem>(8);
+            var all = new byte[34];
+            Buffer.BlockCopy(hand, 0, all, 0, 34);
+            if (melds != null)
+            {
+                foreach (var m in melds)
+                    foreach (var id in m.Ids) all[id / 4]++;
+            }
+
+            int total = 0;
+            for (int i = 0; i < 34; i++) total += all[i];
+
+            if (IsSevenPairs(all, total)) list.Add(new FanItem("七对", 4));
+            if (IsThirteenOrphans(all, total)) list.Add(new FanItem("十三幺", 13));
+
+            if (IsFlush(all)) list.Add(new FanItem("清一色", 4));
+            if (HasStraight(all)) list.Add(new FanItem("一条龙", 2));
+            if (HasBigThreeDragons(all)) list.Add(new FanItem("大三元", 8));
+            if (IsAllTriplets(all, total)) list.Add(new FanItem("碰碰胡", 2));
+
+            if (menQing) list.Add(new FanItem("门清", 1));
+            if (selfDraw) list.Add(new FanItem("自摸", 2));
+            if (gangKai) list.Add(new FanItem("杠上开花", 2));
+            if (haiDi) list.Add(new FanItem("海底捞月", 2));
+
+            return list;
+        }
+
+        public static int TotalFan(List<FanItem> items)
+        {
+            int sum = 0;
+            foreach (var it in items) sum += it.Fan;
+            return sum;
+        }
+
+        static bool IsFlush(byte[] all)
+        {
+            int suit = -1;
+            for (int i = 0; i < 27; i++)
+            {
+                if (all[i] == 0) continue;
+                if (suit < 0) suit = i / 9;
+                else if (suit != i / 9) return false;
+            }
+            for (int i = 27; i < 34; i++) if (all[i] > 0) return false;
+            return suit >= 0;
+        }
+
+        static bool HasStraight(byte[] all)
+        {
+            for (int s = 0; s < 3; s++)
+            {
+                bool ok = true;
+                for (int r = 0; r < 9; r++)
+                    if (all[s * 9 + r] == 0) { ok = false; break; }
+                if (ok) return true;
+            }
+            return false;
+        }
+
+        static bool HasBigThreeDragons(byte[] all)
+        {
+            // 中=31, 发=32, 白=33
+            return all[31] >= 3 && all[32] >= 3 && all[33] >= 3;
+        }
+
+        static bool IsAllTriplets(byte[] all, int total)
+        {
+            if (total % 3 != 2) return false;
+            int pairs = 0, singles = 0;
+            for (int i = 0; i < 34; i++)
+            {
+                int n = all[i];
+                if (n == 0 || n == 4) continue;   // 4 张视为一个杠（面子），不产生单张/将
+                if (n % 3 == 1) singles++;
+                if (n % 3 == 2) pairs++;
+            }
+            return singles == 0 && pairs == 1;
+        }
+
+        static bool IsSevenPairs(byte[] all, int total)
+        {
+            if (total != 14) return false;
+            int pairs = 0;
+            for (int i = 0; i < 34; i++)
+            {
+                if (all[i] % 2 != 0) return false;
+                pairs += all[i] / 2;
+            }
+            return pairs == 7;
+        }
+
+        static readonly int[] Orphans = { 0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33 };
+
+        static bool IsThirteenOrphans(byte[] all, int total)
+        {
+            if (total != 14) return false;
+            int dup = 0;
+            foreach (var c in Orphans)
+            {
+                if (all[c] == 0) return false;
+                dup += all[c] - 1;
+            }
+            for (int i = 0; i < 34; i++)
+                if (Array.IndexOf(Orphans, i) < 0 && all[i] > 0) return false;
+            return dup == 1;
+        }
+    }
+}
+
+// ============================================================
+// File: Core/MahjongSimulator.cs
+// ============================================================
+// MahjongSimulator.cs —— 纯逻辑自测：4 个 AI 自动打完一局，可批量跑用于回归
+using System;
+using System.Collections.Generic;
+
+namespace TTMJ.Core
+{
+    using TTMJ.AI;
+
+    public static class MahjongSimulator
+    {
+        public class Summary
+        {
+            public int Rounds;
+            public int HuRounds;
+            public int DrawRounds;
+            public int Errors;
+            public long TotalSteps;
+            public int MaxSteps;
+            public readonly List<string> ErrorMessages = new List<string>();
+
+            public string Text()
+            {
+                float avg = Rounds > 0 ? (float)TotalSteps / Rounds : 0f;
+                string s = $"模拟 {Rounds} 局：胡牌 {HuRounds}，流局 {DrawRounds}，异常 {Errors}，平均步数 {avg:0.0}，最大步数 {MaxSteps}";
+                foreach (var e in ErrorMessages) s += "\n - " + e;
+                return s;
+            }
+        }
+
+        public static Summary RunMany(int rounds, int baseSeed = 1)
+        {
+            var summary = new Summary { Rounds = rounds };
+            for (int i = 0; i < rounds; i++)
+            {
+                bool hu = false;
+                int steps = RunOne(baseSeed + i, out hu, out string error);
+                summary.TotalSteps += steps;
+                if (steps > summary.MaxSteps) summary.MaxSteps = steps;
+                if (error != null)
+                {
+                    summary.Errors++;
+                    if (summary.ErrorMessages.Count < 10) summary.ErrorMessages.Add($"seed {baseSeed + i}: {error}");
+                    continue;
+                }
+                if (hu) summary.HuRounds++;
+                else summary.DrawRounds++;
+            }
+            return summary;
+        }
+
+        public static int RunOne(int seed, out bool hu, out string error)
+        {
+            hu = false;
+            error = null;
+            var rule = RuleConfig.Blood();
+            rule.DiscardSeconds = 1f;
+            rule.ClaimSeconds = 1f;
+
+            var m = new MahjongMatch();
+            m.Start(rule, seed, 0);
+            if (rule.NeedDingque) m.AutoDingque();
+
+            int steps = 0;
+            try
+            {
+                while (m.State != MatchState.Settle && m.State != MatchState.End)
+                {
+                    if (++steps > 4000) { error = "超过 4000 步未结束"; break; }
+
+                    switch (m.State)
+                    {
+                        case MatchState.Dingque:
+                            m.AutoDingque();
+                            break;
+
+                        case MatchState.Discard:
+                        {
+                            var hand = m.Hands[m.CurrentSeat];
+                            if (hand.Total % 3 == 2 && HuChecker.CanHu(hand.Counts, rule.SevenPairsAllowed))
+                            {
+                                var fans = FanCalculator.Calculate(hand.Counts, hand.Melds, true, false, m.WallRemaining == 0, hand.Melds.Count == 0);
+                                m.SettleHu(m.CurrentSeat, FanCalculator.TotalFan(fans));
+                                hu = true;
+                                break;
+                            }
+
+                            int tile = MahjongAI.ChooseDiscard(hand, m.VisibleCounts(), 2,
+                                hand.HasDingque ? hand.MissSuit : (TileSuit?)null);
+                            if (tile < 0 && hand.TileIds.Count > 0) tile = hand.TileIds[0];
+                            if (tile < 0 || !m.Discard(m.CurrentSeat, tile))
+                            {
+                                error = $"出牌失败 seat={m.CurrentSeat} tile={tile}";
+                            }
+                            break;
+                        }
+
+                        case MatchState.Claim:
+                        {
+                            int code = m.PendingTile / 4;
+                            bool resolved = false;
+
+                            for (int s = 0; s < 4 && !resolved; s++)
+                            {
+                                if (s == m.PendingFrom) continue;
+                                var h = m.Hands[s];
+                                if (h.CountOf(code) >= 4) continue;
+                                h.Counts[code]++;
+                                bool can = HuChecker.CanHu(h.Counts, rule.SevenPairsAllowed);
+                                if (!can) { h.Counts[code]--; continue; }
+                                var fans = FanCalculator.Calculate(h.Counts, h.Melds, false, false, m.WallRemaining == 0, h.Melds.Count == 0);
+                                h.Counts[code]--;
+                                if (m.ClaimHu(s))
+                                {
+                                    m.SettleHu(s, FanCalculator.TotalFan(fans));
+                                    hu = true;
+                                    resolved = true;
+                                }
+                            }
+                            if (resolved) break;
+
+                            for (int s = 0; s < 4 && !resolved; s++)
+                            {
+                                if (s == m.PendingFrom) continue;
+                                if (m.CanGang(s, code) && m.ClaimGang(s)) resolved = true;
+                            }
+                            for (int s = 0; s < 4 && !resolved; s++)
+                            {
+                                if (s == m.PendingFrom) continue;
+                                if (m.CanPeng(s, code) && m.ClaimPeng(s)) resolved = true;
+                            }
+                            if (!resolved) m.ResolveClaim();
+                            break;
+                        }
+
+                        case MatchState.Hu:
+                            // 正常流程会在 Claim/自摸时 Settle；此处兜底
+                            m.SettleHu(m.CurrentSeat, 1);
+                            hu = true;
+                            break;
+
+                        case MatchState.Deal:
+                        case MatchState.Exchange:
+                        case MatchState.Draw:
+                        case MatchState.Init:
+                            m.Tick(1f);
+                            break;
+
+                        default:
+                            break;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex.GetType().Name + ": " + ex.Message;
+            }
+            return steps;
+        }
+    }
+}
+// ============================================================
+// File: Core/MahjongTypes.cs
+// ============================================================
+// MahjongTypes.cs —— 牌 / 副露 / 手牌（纯 C#，不依赖 UnityEngine）
+// 牌编码：0-8 万1-9，9-17 筒1-9，18-26 条1-9，27-33 东南西北中发白
+// 物理牌 = Code * 4 + Copy，共 136 张
+
+using System;
+using System.Collections.Generic;
+
+namespace TTMJ.Core
+{
+    public enum TileSuit : byte { Wan = 0, Tong = 1, Tiao = 2, Honor = 3 }
+
+    public readonly struct MahjongTile
+    {
+        public readonly byte Code;   // 0..33
+        public readonly byte Copy;   // 0..3
+
+        public MahjongTile(byte code, byte copy = 0)
+        {
+            Code = code;
+            Copy = (byte)(copy & 3);
+        }
+
+        public TileSuit Suit => (TileSuit)(Code / 9);
+        public bool IsHonor => Code >= 27;
+        public int Rank => Code < 27 ? (Code % 9) + 1 : Code - 26;  // 字牌 1..7
+        public int Id => Code * 4 + Copy;
+
+        public static MahjongTile FromId(int id) =>
+            new MahjongTile((byte)(id / 4), (byte)(id % 4));
+
+        static readonly string[] Honors = { "东", "南", "西", "北", "中", "发", "白" };
+        static readonly string[] SuitNames = { "万", "筒", "条" };
+
+        public string Display
+        {
+            get
+            {
+                if (IsHonor) return Honors[Rank - 1];
+                return Rank + SuitNames[(int)Suit];
+            }
+        }
+
+        public override string ToString() => Display + "#" + Copy;
+    }
+
+    public enum MeldType : byte { Chi, Peng, Gang, AnGang, BuGang }
+
+    public struct Meld
+    {
+        public MeldType Type;
+        public int[] Ids;      // 杠为 4 张，其余 3 张
+        public int FromSeat;   // 点炮者座位，-1 表示自摸/暗杠
+
+        public Meld(MeldType type, int[] ids, int fromSeat)
+        {
+            Type = type;
+            Ids = ids;
+            FromSeat = fromSeat;
+        }
+
+        public bool IsGang => Type == MeldType.Gang || Type == MeldType.AnGang || Type == MeldType.BuGang;
+    }
+
+    /// <summary>一个座位的手牌：34 计数 + 原始 id（表现层排序用）+ 副露</summary>
+    public class HandData
+    {
+        public readonly byte[] Counts = new byte[34];
+        public readonly List<int> TileIds = new List<int>(16);
+        public readonly List<Meld> Melds = new List<Meld>(4);
+
+        public TileSuit MissSuit = TileSuit.Wan;
+        public bool HasDingque = false;
+
+        public int Total => TileIds.Count;
+        public bool IsEmpty => TileIds.Count == 0;
+
+        public void Clear()
+        {
+            Array.Clear(Counts, 0, Counts.Length);
+            TileIds.Clear();
+            Melds.Clear();
+            HasDingque = false;
+        }
+
+        public void Add(int tileId)
+        {
+            TileIds.Add(tileId);
+            Counts[tileId / 4]++;
+        }
+
+        /// <summary>移除任意的一张同编码牌</summary>
+        public bool Remove(int tileId)
+        {
+            int code = tileId / 4;
+            if (Counts[code] == 0) return false;
+            Counts[code]--;
+            for (int i = 0; i < TileIds.Count; i++)
+            {
+                if (TileIds[i] / 4 == code)
+                {
+                    TileIds.RemoveAt(i);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public int CountOf(int code) => code >= 0 && code < 34 ? Counts[code] : 0;
+
+        /// <summary>按 万→筒→条→字 排序，同编码按 Copy</summary>
+        public void Sort()
+        {
+            TileIds.Sort((a, b) =>
+            {
+                int c = a / 4, d = b / 4;
+                if (c != d) return c.CompareTo(d);
+                return (a % 4).CompareTo(b % 4);
+            });
+        }
+
+        public void AddMeld(Meld m)
+        {
+            Melds.Add(m);
+            foreach (var id in m.Ids)
+            {
+                if (m.Type == MeldType.AnGang) continue;
+                // 副露不再计入 Counts（胡判只看暗手）
+            }
+        }
+
+        /// <summary>把当前暗手计数拷一份给算法用</summary>
+        public byte[] SnapshotCounts()
+        {
+            var copy = new byte[34];
+            Buffer.BlockCopy(Counts, 0, copy, 0, 34);
+            return copy;
+        }
+    }
+
+    public static class TileCodes
+    {
+        public const int CodeCount = 34;
+        public const int TotalTiles = 136;
+
+        public static bool IsValid(int code) => code >= 0 && code < CodeCount;
+        public static int CodeOf(int tileId) => tileId / 4;
+        public static int CopyOf(int tileId) => tileId % 4;
+    }
+}
+// ============================================================
+// File: Core/ReplayRecorder.cs
+// ============================================================
+// ReplayRecorder.cs —— 对局录像：seed + 操作序列即可完整复现（用于复盘、分享、风控）
+// 只记录「输入」，不记录「结果」：回放时用同一 seed 重跑 Core，结果必须一致
+
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace TTMJ.Core
+{
+    public struct ReplayStep
+    {
+        public int Seq;
+        public byte Op;        // 与 Net.OpCode 对齐：Draw=0, Discard=6, Peng=8, Gang=9, Hu=10, Pass=11
+        public int Seat;
+        public int TileId;
+
+        public ReplayStep(int seq, byte op, int seat, int tileId)
+        {
+            Seq = seq; Op = op; Seat = seat; TileId = tileId;
+        }
+    }
+
+    public class ReplayLog
+    {
+        public string RuleId = "blood";
+        public int Seed;
+        public int DealerSeat;
+        public long StartTicks;
+        public readonly List<ReplayStep> Steps = new List<ReplayStep>(256);
+
+        public void Add(byte op, int seat, int tileId)
+        {
+            Steps.Add(new ReplayStep(Steps.Count, op, seat, tileId));
+        }
+
+        /// <summary>紧凑文本：便于存 DB / 分享链接（比 JSON 小 60%）</summary>
+        public string ToText()
+        {
+            var sb = new StringBuilder(64 + Steps.Count * 12);
+            sb.Append(RuleId).Append('|').Append(Seed).Append('|').Append(DealerSeat)
+              .Append('|').Append(StartTicks).Append('\n');
+            foreach (var s in Steps)
+                sb.Append(s.Op).Append(',').Append(s.Seat).Append(',').Append(s.TileId).Append(';');
+            return sb.ToString();
+        }
+
+        public static ReplayLog FromText(string text)
+        {
+            var log = new ReplayLog();
+            if (string.IsNullOrEmpty(text)) return log;
+            var lines = text.Split('\n');
+            var head = lines[0].Split('|');
+            if (head.Length >= 4)
+            {
+                log.RuleId = head[0];
+                int.TryParse(head[1], out log.Seed);
+                int.TryParse(head[2], out log.DealerSeat);
+                long.TryParse(head[3], out log.StartTicks);
+            }
+            if (lines.Length > 1)
+            {
+                foreach (var token in lines[1].Split(';'))
+                {
+                    if (string.IsNullOrEmpty(token)) continue;
+                    var p = token.Split(',');
+                    if (p.Length < 3) continue;
+                    byte op; int seat, tile;
+                    byte.TryParse(p[0], out op);
+                    int.TryParse(p[1], out seat);
+                    int.TryParse(p[2], out tile);
+                    log.Steps.Add(new ReplayStep(log.Steps.Count, op, seat, tile));
+                }
+            }
+            return log;
+        }
+    }
+
+    /// <summary>挂在 MahjongMatch 上自动记录</summary>
+    public class ReplayRecorder
+    {
+        public ReplayLog Log { get; private set; } = new ReplayLog();
+        MahjongMatch _match;
+
+        public void Attach(MahjongMatch match, string ruleId, int seed, int dealerSeat)
+        {
+            Detach();
+            _match = match;
+            Log = new ReplayLog { RuleId = ruleId, Seed = seed, DealerSeat = dealerSeat, StartTicks = DateTime.UtcNow.Ticks };
+            _match.TileDrawn += OnDraw;
+            _match.TileDiscarded += OnDiscard;
+            _match.HuDeclared += OnHu;
+        }
+
+        public void Detach()
+        {
+            if (_match == null) return;
+            _match.TileDrawn -= OnDraw;
+            _match.TileDiscarded -= OnDiscard;
+            _match.HuDeclared -= OnHu;
+            _match = null;
+        }
+
+        void OnDraw(int seat, int tileId) => Log.Add(0, seat, tileId);
+        void OnDiscard(int seat, int tileId) => Log.Add(6, seat, tileId);
+        void OnHu(int seat, List<FanItem> fans) => Log.Add(10, seat, -1);
+
+        /// <summary>回放：用同一 seed 重跑，逐步校验座位与牌是否一致</summary>
+        public static bool Verify(ReplayLog log, RuleConfig rule, out string error)
+        {
+            error = null;
+            var m = new MahjongMatch();
+            m.Start(rule, log.Seed, log.DealerSeat);
+
+            foreach (var step in log.Steps)
+            {
+                switch (step.Op)
+                {
+                    case 0: // Draw 由状态机自动推进，跳过
+                        break;
+                    case 6:
+                        if (m.State != MatchState.Discard || m.CurrentSeat != step.Seat)
+                        { error = $"seq {step.Seq}: 非出牌时机"; return false; }
+                        if (!m.Discard(step.Seat, step.TileId))
+                        { error = $"seq {step.Seq}: 出牌失败 {step.TileId}"; return false; }
+                        break;
+                    default:
+                        break;
+                }
+            }
+            return true;
+        }
+    }
+}
+// ============================================================
+// File: Core/RuleConfig.cs
+// ============================================================
+// RuleConfig.cs —— 玩法规则（纯 C# 的 POCO，服务端与客户端共用）
+// 换玩法只换配置，不改代码
+
+using System;
+
+namespace TTMJ.Core
+{
+    [Serializable]
+    public class RuleConfig
+    {
+        public string Id = "blood";
+        public string DisplayName = "血战到底";
+
+        // 玩法开关
+        public bool AllowChi = false;          // 四川麻将不吃
+        public bool NeedDingque = true;        // 定缺
+        public bool ExchangeThree = false;     // 换三张
+        public int LaiziCount = 0;             // 癞子（红中血流 = 6）
+        public bool MultiHu = false;           // 血流：可多次胡
+        public bool SevenPairsAllowed = true;
+        public bool CanPassClaim = true;
+
+        // 经济
+        public int BaseScore = 3000;
+        public int MaxMultiplier = 300;
+        public int ServiceFeePercent = 5;
+
+        // 时间（秒）
+        public float DiscardSeconds = 15f;
+        public float ClaimSeconds = 12f;
+        public bool AutoHostAfterTimeout = true;
+
+        public static RuleConfig Blood() => new RuleConfig
+        {
+            Id = "blood", DisplayName = "血战到底",
+            AllowChi = false, NeedDingque = true, MultiHu = false, BaseScore = 3000
+        };
+
+        public static RuleConfig Flow() => new RuleConfig
+        {
+            Id = "flow", DisplayName = "血流成河",
+            AllowChi = false, NeedDingque = true, MultiHu = true, BaseScore = 2000
+        };
+
+        public static RuleConfig HongZhong() => new RuleConfig
+        {
+            Id = "hong", DisplayName = "红中血流",
+            AllowChi = false, NeedDingque = true, MultiHu = true, LaiziCount = 6, BaseScore = 5000
+        };
+
+        public static RuleConfig Exchange() => new RuleConfig
+        {
+            Id = "exchange", DisplayName = "换三张",
+            AllowChi = false, NeedDingque = true, ExchangeThree = true, BaseScore = 3000
+        };
+    }
+}
+// ============================================================
+// File: Core/Scoring.cs
+// ============================================================
+// Scoring.cs —— 结算算分：番 → 倍数 → 底分，含自摸/点炮/杠分/封顶/服务费
+// 零和约束：四人分数变化之和 = 0（服务费单独进系统账，不计入玩家账变）
+
+using System;
+using System.Collections.Generic;
+
+namespace TTMJ.Core
+{
+    public class ScoreLine
+    {
+        public int Seat;
+        public int Delta;
+        public string Reason;
+        public ScoreLine(int seat, int delta, string reason)
+        {
+            Seat = seat; Delta = delta; Reason = reason;
+        }
+    }
+
+    public class ScoreResult
+    {
+        public int[] Delta = new int[4];
+        public List<ScoreLine> Lines = new List<ScoreLine>(8);
+        public int TotalFan;
+        public int Multiplier;
+        public int Base;
+        public int ServiceFee;
+    }
+
+    public static class Scoring
+    {
+        /// <summary>倍数 = 各番型因子相乘（清一色×4、自摸×2 …），按封顶截断</summary>
+        public static int MultiplierOf(List<FanItem> fans, int maxMultiplier)
+        {
+            if (fans == null || fans.Count == 0) return 1;
+            long m = 1;
+            foreach (var f in fans) m *= Math.Max(1, f.Fan);
+            return (int)Math.Min(m, maxMultiplier);
+        }
+
+        /// <summary>兼容旧签名：把总番当单因子处理</summary>
+        public static int MultiplierOf(int totalFan, int maxMultiplier)
+            => Math.Min(Math.Max(1, totalFan), maxMultiplier);
+
+        /// <summary>
+        /// 结算一手胡牌。
+        /// </summary>
+        /// <param name="rule">玩法配置</param>
+        /// <param name="winnerSeat">赢家</param>
+        /// <param name="fans">番型明细</param>
+        /// <param name="loserSeat">点炮者；自摸传 -1</param>
+{
+    public class TTMJGameController : MonoBehaviour
+    {
+        [Header("配置资产")]
+        public RuleSetAsset ruleAsset;
+        public TileSpriteLibrary tileLibrary;
+
+        [Header("牌桌视图")]
+        public RectTransform tableRoot;
+        public RectTransform wallAnchor;
+        public HandView handView;
+        public TileView riverTilePrefab;
+        public RectTransform[] riverRoots = new RectTransform[4];
+        public RectTransform[] meldRoots = new RectTransform[4];
+        public OpponentHandView[] opponentHands = new OpponentHandView[4];
+        public SeatView[] seats = new SeatView[4];
+        public VFXHuView huVfx;
+        public UIParticleFx particles;
+
+        [Header("HUD")]
+        public Text turnText;
+        public Text wallText;
+        public Text roundText;
+        public Text modeText;
+        public Image timerFill;
+        public Button discardButton;
+        public Button autoButton;
+        public Text autoText;
+        public Button restartButton;
+        public Button tingButton;
+        public Button shareButton;
+
+        [Header("面板")]
+        public ClaimBarView claimBar;
+        public ResultPanelView resultPanel;
+        public ToastView toast;
+        public CanvasGroup lobbyGroup;
+        public CanvasGroup fadeGroup;
+        public GameObject rulesRoot;
+        public Button startButton;
+        public Button rulesButton;
+        public Button closeRulesButton;
+        public Button againButton;
+        public Button lobbyButton;
+
+        [Header("服务")]
+        public TTMJAudio audio;
+
+        MahjongMatch _match;
+        RuleConfig _rule;
+        bool _roundActive;
+        bool _resultShown;
+        bool _resultPending;
+        bool _autoPlayer;
+        int _lastWinner = -1;
+        bool _lastSelfDraw;
+        List<FanItem> _lastFans;
+        int _seed;
+        int _roundNo;
+        string _modeTitle = "血战到底";
+
+        Coroutine _aiCo;
+        Coroutine _selfHuCo;
+        Coroutine _claimCo;
+        Coroutine _dingqueCo;
+
+        readonly List<TileView>[] _riverViews = new List<TileView>[4];
+        readonly List<TileView>[] _meldViews = new List<TileView>[4];
+        readonly int[] _meldSig = new int[4] { -1, -1, -1, -1 };
+
+        static readonly string[] SeatNames = { "我", "下家", "对家", "上家" };
+        static readonly string[] SeatInitials = { "我", "下", "对", "上" };
+        static readonly Color[] SeatColors =
+        {
+            new Color(0.82f, 0.68f, 0.32f),
+            new Color(0.28f, 0.62f, 0.50f),
+            new Color(0.72f, 0.32f, 0.28f),
+            new Color(0.30f, 0.50f, 0.72f)
+        };
+
+        void Awake()
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                _riverViews[i] = new List<TileView>(24);
+                _meldViews[i] = new List<TileView>(12);
+            }
+            var selectedRule = TTMJModeCatalog.LoadRule();
+            if (selectedRule && (!ruleAsset || GameSession.AutoStart)) ruleAsset = selectedRule;
+            if (ruleAsset) _rule = ruleAsset.ToConfig();
+            else _rule = RuleConfig.Blood();
+            BindButtons();
+        }
+
+        void Start()
+        {
+            DOTween.SetTweensCapacity(1500, 600);
+            if (handView)
+            {
+                handView.library = tileLibrary;
+                handView.TileClicked += OnHandTileClicked;
+            }
+            if (claimBar)
+            {
+                if (claimBar.pengButton) claimBar.pengButton.onClick.AddListener(() => PlayerClaim(MeldType.Peng));
+                if (claimBar.gangButton) claimBar.gangButton.onClick.AddListener(() => PlayerClaim(MeldType.Gang));
+                if (claimBar.huButton) claimBar.huButton.onClick.AddListener(PlayerHu);
+                if (claimBar.passButton) claimBar.passButton.onClick.AddListener(PlayerPass);
+            }
+            if (resultPanel)
+            {
+                if (resultPanel.againButton) resultPanel.againButton.onClick.AddListener(RestartRound);
+                if (resultPanel.lobbyButton) resultPanel.lobbyButton.onClick.AddListener(ShowLobby);
+            }
+            if (againButton) againButton.onClick.AddListener(RestartRound);
+            if (lobbyButton) lobbyButton.onClick.AddListener(ShowLobby);
+
+            for (int s = 0; s < 4; s++)
+                if (seats[s]) seats[s].Bind(SeatNames[s], SeatInitials[s], 0, false, SeatColors[s]);
+
+            if (modeText) modeText.text = _rule.DisplayName + " · 单机 1v3";
+            if (wallText) wallText.text = "余牌 136";
+            if (turnText) turnText.text = "点击「开始游戏」";
+            if (GameSession.AutoStart)
+            {
+                GameSession.AutoStart = false;
+                StartGame();
+            }
+            else
+            {
+                ShowLobbyImmediate();
+            }
+        }
+
+        void OnDestroy()
+        {
+            Unsubscribe();
+            if (handView) handView.TileClicked -= OnHandTileClicked;
+        }
+
+        void BindButtons()
+        {
+            if (startButton) startButton.onClick.AddListener(StartGame);
+            if (rulesButton) rulesButton.onClick.AddListener(ShowRules);
+            if (closeRulesButton) closeRulesButton.onClick.AddListener(HideRules);
+            if (discardButton) discardButton.onClick.AddListener(TryDiscardSelected);
+            if (autoButton) autoButton.onClick.AddListener(ToggleAuto);
+            if (restartButton) restartButton.onClick.AddListener(RestartRound);
+            if (tingButton) tingButton.onClick.AddListener(ShowTing);
+            if (shareButton) shareButton.onClick.AddListener(ShareResult);
+        }
+
+        void Update()
+        {
+            if (lobbyGroup && lobbyGroup.gameObject.activeInHierarchy)
+            {
+                if (Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.KeypadEnter))
+                    StartGame();
+                return;
+            }
+            if (_match == null || !_roundActive)
+            {
+                if (_resultShown && resultPanel && resultPanel.gameObject.activeSelf)
+                {
+                    if (Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.Return))
+                        RestartRound();
+                    else if (Input.GetKeyDown(KeyCode.Escape))
+                        ShowLobby();
+                }
+                return;
+            }
+
+            _match.Tick(Time.deltaTime);
+            if (_match.State == MatchState.Claim && Input.GetKeyDown(KeyCode.P)) PlayerPass();
+            if (Input.GetKeyDown(KeyCode.A)) ToggleAuto();
+            if (Input.GetKeyDown(KeyCode.Space)) TryDiscardSelected();
+            if (Input.GetKeyDown(KeyCode.R)) RestartRound();
+            UpdateHud();
+        }
+
+        // =====================================================================
+        // 开局
+        // =====================================================================
+        void StartGame()
+        {
+            if (_roundActive) return;
+            if (startButton) startButton.interactable = false;
+            if (lobbyGroup)
+            {
+                lobbyGroup.DOKill();
+                lobbyGroup.DOFade(0f, 0.25f).SetEase(Ease.OutQuad)
+                    .OnComplete(() =>
+                    {
+                        lobbyGroup.gameObject.SetActive(false);
+                        StartCoroutine(DelayedStart(0.12f));
+                    });
+            }
+            else
+            {
+                StartCoroutine(DelayedStart(0.2f));
+            }
+        }
+
+        IEnumerator DelayedStart(float delay)
+        {
+            yield return new WaitForSeconds(delay);
+            if (!_roundActive) StartRound();
+        }
+
+        void StartRound()
+        {
+            StopAllCoroutines();
+            Unsubscribe();
+            ClearTable();
+
+            if (ruleAsset) _rule = ruleAsset.ToConfig();
+            _modeTitle = TTMJModeCatalog.Get(TTMJModeCatalog.SelectedId).title;
+            ReplaceLegacyBrand();
+            _roundActive = true;
+            _resultShown = false;
+            _resultPending = false;
+            _lastWinner = -1;
+            _lastFans = null;
+            _lastSelfDraw = false;
+            _roundNo++;
+            _seed = new System.Random(System.Environment.TickCount ^ _roundNo * 7919).Next(1, int.MaxValue);
+
+            _match = new MahjongMatch();
+            Subscribe();
+
+            if (handView) handView.gameObject.SetActive(true);
+            if (discardButton) { discardButton.gameObject.SetActive(true); discardButton.interactable = false; }
+            if (autoButton) autoButton.gameObject.SetActive(true);
+            if (restartButton) restartButton.gameObject.SetActive(true);
+            if (claimBar) claimBar.Hide(true);
+            if (resultPanel) resultPanel.Hide(true);
+            if (toast) toast.Hide();
+
+            _match.Start(_rule, _seed, 0);
+
+            if (handView)
+            {
+                handView.Render(_match.Hands[0].TileIds);
+                handView.PlayDeal(new Vector2(0f, 250f), 0.016f);
+            }
+            RefreshOpponents(true);
+            RefreshSeats();
+            UpdateHud();
+
+            if (turnText) turnText.text = "发牌完成，自动定缺…";
+            if (toast) toast.Show("开局 · " + _rule.DisplayName, 1.5f);
+            if (audio) audio.Play("whoosh", 0.8f);
+        }
+
+        void ReplaceLegacyBrand()
+        {
+            foreach (var text in FindObjectsOfType<Text>())
+            {
+                if (!text) continue;
+                if (text.text == "国潮麻将" || text.text == "巷口麻将") text.text = "一起胡牌";
+                else if (text.text.Contains("巷口麻将")) text.text = text.text.Replace("巷口麻将", "一起胡牌");
+                if (text.text.Contains("血流成河")) text.text = text.text.Replace("血流成河", _modeTitle);
+            }
+        }
+
+        void Unsubscribe()
+        {
+            if (_match == null) return;
+            _match.StateChanged -= OnStateChanged;
+            _match.TileDrawn -= OnTileDrawn;
+            _match.TileDiscarded -= OnTileDiscarded;
+            _match.HuDeclared -= OnHuDeclared;
+            _match.Settled -= OnSettled;
+        }
+
+        void Subscribe()
+        {
+            _match.StateChanged += OnStateChanged;
+            _match.TileDrawn += OnTileDrawn;
+            _match.TileDiscarded += OnTileDiscarded;
+            _match.HuDeclared += OnHuDeclared;
+            _match.Settled += OnSettled;
+        }
+
+        void ClearTable()
+        {
+            if (_match != null)
+            {
+                for (int s = 0; s < 4; s++)
+                {
+                    for (int i = 0; i < _riverViews[s].Count; i++)
+                        if (_riverViews[s][i]) Destroy(_riverViews[s][i].gameObject);
+                    for (int i = 0; i < _meldViews[s].Count; i++)
+                        if (_meldViews[s][i]) Destroy(_meldViews[s][i].gameObject);
+                    _riverViews[s].Clear();
+                    _meldViews[s].Clear();
+                    _meldSig[s] = -1;
+                }
+            }
+            if (handView) handView.ClearAll();
+            for (int s = 1; s < 4; s++) if (opponentHands[s]) opponentHands[s].Clear();
+            if (claimBar) claimBar.Hide(true);
+            if (resultPanel) resultPanel.Hide(true);
+            if (huVfx) huVfx.gameObject.SetActive(false);
+        }
+
+        // =====================================================================
+        // 状态
+        // =====================================================================
+        void OnStateChanged(MatchState from, MatchState to)
+        {
+            if (!_roundActive) return;
+            switch (to)
+            {
+                case MatchState.Dingque:
+                    if (_dingqueCo != null) StopCoroutine(_dingqueCo);
+                    _dingqueCo = StartCoroutine(DingqueFlow());
+                    break;
+                case MatchState.Discard:
+                    OnDiscardPhase();
+                    break;
+                case MatchState.Claim:
+                    OnClaimPhase();
+                    break;
+                case MatchState.Settle:
+                    if (discardButton) discardButton.interactable = false;
+                    if (_lastWinner < 0) StartResultPending(0.35f);
+                    break;
+            }
+            RefreshOpponents(false);
+            RefreshSeats();
+            UpdateHud();
+        }
+
+        IEnumerator DingqueFlow()
+        {
+            yield return new WaitForSeconds(1.0f);
+            if (!_roundActive || _match == null || _match.State != MatchState.Dingque) yield break;
+            _match.AutoDingque();
+            string s = "";
+            for (int i = 0; i < 4; i++)
+                s += SeatNames[i] + " " + SuitName(_match.Hands[i].MissSuit) + "  ";
+            if (toast) toast.Show("自动定缺：" + s, 2.3f);
+            RefreshSeats();
+            UpdateHud();
+        }
+
+        static string SuitName(TileSuit s)
+        {
+            switch (s)
+            {
+                case TileSuit.Wan: return "万";
+                case TileSuit.Tong: return "筒";
+                case TileSuit.Tiao: return "条";
+                default: return "字";
+            }
+        }
+
+        void OnDiscardPhase()
+        {
+            if (_match == null) return;
+            RefreshOpponents(false);
+            RefreshSeats();
+            if (handView && _match.Hands[0] != null)
+                handView.Render(_match.Hands[0].TileIds);
+
+            int seat = _match.CurrentSeat;
+            if (seat == 0 && !_autoPlayer)
+            {
+                if (discardButton) discardButton.interactable = true;
+                if (toast) toast.Show("轮到你出牌", 1.1f);
+            }
+            else
+            {
+                if (discardButton) discardButton.interactable = false;
+                if (_aiCo != null) StopCoroutine(_aiCo);
+                _aiCo = StartCoroutine(AIDiscardFlow(seat, 0.55f));
+            }
+        }
+
+        IEnumerator AIDiscardFlow(int seat, float delay)
+        {
+            yield return new WaitForSeconds(delay);
+            if (!_roundActive || _match == null || _match.State != MatchState.Discard || _match.CurrentSeat != seat)
+                yield break;
+
+            var hand = _match.Hands[seat];
+            int tile = MahjongAI.ChooseDiscard(hand, _match.VisibleCounts(), 2,
+                hand.HasDingque ? hand.MissSuit : (TileSuit?)null);
+            if (tile < 0 && hand.TileIds.Count > 0) tile = hand.TileIds[0];
+            if (tile >= 0) _match.Discard(seat, tile);
+        }
+
+        // =====================================================================
+        // 摸牌 / 出牌 / 自摸
+        // =====================================================================
+        void OnTileDrawn(int seat, int tileId)
+        {
+            if (!_roundActive || _match == null) return;
+            if (seat == 0 && handView)
+            {
+                handView.Render(_match.Hands[0].TileIds, tileId);
+                handView.PlayDraw(new Vector2(0f, 220f));
+                if (audio) audio.Play("draw", 0.8f);
+            }
+            RefreshOpponents(false);
+            RefreshSeats();
+            UpdateHud();
+
+            if (_selfHuCo != null) StopCoroutine(_selfHuCo);
+            _selfHuCo = StartCoroutine(CheckSelfHu(seat, 0.36f));
+        }
+
+        IEnumerator CheckSelfHu(int seat, float delay)
+        {
+            yield return new WaitForSeconds(delay);
+            if (!_roundActive || _match == null) yield break;
+            if (_match.State != MatchState.Discard || _match.CurrentSeat != seat) yield break;
+
+            var hand = _match.Hands[seat];
+            if (hand.Total % 3 != 2) yield break;
+            if (!HuChecker.CanHu(hand.Counts, _rule.SevenPairsAllowed)) yield break;
+
+            var fans = FanCalculator.Calculate(hand.Counts, hand.Melds, true, false,
+                _match.WallRemaining == 0, hand.Melds.Count == 0);
+            _lastWinner = seat;
+            _lastSelfDraw = true;
+            _lastFans = fans;
+            int total = FanCalculator.TotalFan(fans);
+            if (toast) toast.Show(SeatNames[seat] + " 自摸！", 1.5f);
+            if (audio) audio.Play("hu");
+            if (huVfx) huVfx.Play();
+            _match.SettleHu(seat, total);
+        }
+
+        void OnTileDiscarded(int seat, int tileId)
+        {
+            if (!_roundActive || _match == null) return;
+            int index = _match.Rivers[seat].Count - 1;
+            if (index < 0) return;
+
+            TileView source = null;
+            if (seat == 0 && handView) source = handView.GetView(tileId);
+            SpawnRiverTile(seat, tileId, index, source);
+
+            if (seat == 0 && handView) handView.Render(_match.Hands[0].TileIds);
+            RefreshOpponents(false);
+            RefreshMelds();
+            RefreshSeats();
+            UpdateHud();
+            if (audio) audio.Play("discard", 0.9f);
+            if (particles) particles.Burst(Vector2.zero, 8, new Color(0.95f, 0.82f, 0.46f, 1f), 70f, false);
+        }
+
+        void SpawnRiverTile(int seat, int tileId, int index, TileView source)
+        {
+            if (!riverTilePrefab || !riverRoots[seat]) return;
+            var view = Instantiate(riverTilePrefab, riverRoots[seat]);
+            var rt = view.Rect;
+            view.Bind(tileId, tileLibrary, true);
+            view.SetInteractable(false);
+            rt.sizeDelta = new Vector2(52f, 72f);
+            rt.localRotation = Quaternion.identity;
+            rt.localScale = Vector3.one * 0.72f;
+
+            Vector2 target = RiverPos(index);
+            Vector2 start = target + new Vector2(0f, 46f);
+            if (source && source.Rect)
+            {
+                Vector3 world = source.Rect.position;
+                start = riverRoots[seat].InverseTransformPoint(world);
+            }
+            rt.anchoredPosition = start;
+            _riverViews[seat].Add(view);
+
+            var seq = DOTween.Sequence().SetLink(view.gameObject);
+            seq.Append(rt.DOAnchorPos(target, 0.18f).SetEase(Ease.OutCubic))
+               .Join(rt.DOScale(0.72f, 0.18f).SetEase(Ease.OutBack))
+               .OnComplete(() => { if (view && view.Rect) view.Rect.anchoredPosition = target; });
+        }
+
+        static Vector2 RiverPos(int index)
+        {
+            int col = index % 8;
+            int row = index / 8;
+            return new Vector2(-196f + col * 56f, 26f + row * 72f);
+        }
+
+        // =====================================================================
+        // 鸣牌
+        // =====================================================================
+        void OnClaimPhase()
+        {
+            if (_match == null) return;
+            RefreshOpponents(false);
+            RefreshSeats();
+            if (discardButton) discardButton.interactable = false;
+
+            int code = _match.PendingTile / 4;
+            bool meHu = CanSeatHu(0, code);
+            bool meGang = CanSeatGang(0, code);
+            bool mePeng = CanSeatPeng(0, code);
+
+            if (_autoPlayer)
+            {
+                if (_claimCo != null) StopCoroutine(_claimCo);
+                _claimCo = StartCoroutine(AutoPlayerClaimFlow(0.5f));
+                return;
+            }
+            if (meHu)
+            {
+                if (claimBar) claimBar.Show(false, false, true);
+                if (toast) toast.Show("可以胡牌！", 1.1f);
+                return;
+            }
+            if (TryRivalHuNow()) return;
+
+            if (meGang || mePeng)
+            {
+                if (claimBar) claimBar.Show(mePeng, meGang, false);
+                if (toast) toast.Show(meGang ? "可以杠！" : "可以碰！", 1.0f);
+                return;
+            }
+
+            if (_claimCo != null) StopCoroutine(_claimCo);
+            _claimCo = StartCoroutine(RivalClaimFlow(0.55f));
+        }
+
+        void PlayerClaim(MeldType type)
+        {
+            if (_match == null || _match.State != MatchState.Claim) return;
+            int from = _match.PendingFrom;
+            bool ok = type == MeldType.Gang ? _match.ClaimGang(0) : _match.ClaimPeng(0);
+            if (ok)
+            {
+                RemoveLastRiverVisual(from);
+                RefreshMelds();
+                RefreshOpponents(false);
+                if (toast) toast.Show(type == MeldType.Gang ? "我 杠！" : "我 碰！", 1.2f);
+                if (audio) audio.Play(type == MeldType.Gang ? "gang" : "peng");
+                if (particles) particles.Burst(Vector2.zero, 18, new Color(1f, 0.8f, 0.36f, 1f), 140f, true);
+            }
+            else if (toast) toast.Show("鸣牌失败（牌已被处理）", 1.0f);
+            if (claimBar) claimBar.Hide();
+        }
+
+        void PlayerHu()
+        {
+            if (_match == null || _match.State != MatchState.Claim) return;
+            if (!_match.ClaimHu(0)) { if (toast) toast.Show("不能胡", 1.0f); return; }
+            if (claimBar) claimBar.Hide();
+        }
+
+        void PlayerPass()
+        {
+            if (claimBar) claimBar.Hide();
+            if (_match == null || _match.State != MatchState.Claim) return;
+            if (TryRivalHuNow()) return;
+            if (TryRivalGangPengNow()) return;
+            _match.ResolveClaim();
+        }
+
+        bool TryRivalHuNow()
+        {
+            if (_match == null) return false;
+            int code = _match.PendingTile / 4;
+            for (int s = 1; s <= 3; s++)
+            {
+                if (s == _match.PendingFrom) continue;
+                if (!CanSeatHu(s, code)) continue;
+                if (_match.ClaimHu(s)) return true;
+            }
+            return false;
+        }
+
+        bool TryRivalGangPengNow()
+        {
+            if (_match == null) return false;
+            int code = _match.PendingTile / 4;
+            int from = _match.PendingFrom;
+            for (int s = 1; s <= 3; s++)
+            {
+                if (s == from) continue;
+                if (CanSeatGang(s, code) && _match.ClaimGang(s))
+                {
+                    RemoveLastRiverVisual(from);
+                    if (toast) toast.Show(SeatNames[s] + " 杠！", 1.0f);
+                    return true;
+                }
+            }
+            for (int s = 1; s <= 3; s++)
+            {
+                if (s == from) continue;
+                if (CanSeatPeng(s, code) && MahjongAI.ShouldPeng(_match.Hands[s], code, 2) && _match.ClaimPeng(s))
+                {
+                    RemoveLastRiverVisual(from);
+                    if (toast) toast.Show(SeatNames[s] + " 碰！", 1.0f);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        IEnumerator RivalClaimFlow(float delay)
+        {
+            yield return new WaitForSeconds(delay);
+            if (!_roundActive || _match == null || _match.State != MatchState.Claim) yield break;
+            if (TryRivalHuNow()) yield break;
+            if (TryRivalGangPengNow()) yield break;
+            _match.ResolveClaim();
+        }
+
+        IEnumerator AutoPlayerClaimFlow(float delay)
+        {
+            yield return new WaitForSeconds(delay);
+            if (!_roundActive || _match == null || _match.State != MatchState.Claim) yield break;
+            int code = _match.PendingTile / 4;
+
+            if (CanSeatHu(0, code) && _match.ClaimHu(0)) yield break;
+            if (TryRivalHuNow()) yield break;
+
+            int from = _match.PendingFrom;
+            if (CanSeatGang(0, code) && _match.ClaimGang(0))
+            {
+                RemoveLastRiverVisual(from);
+                yield break;
+            }
+            if (CanSeatPeng(0, code) && _match.ClaimPeng(0))
+            {
+                RemoveLastRiverVisual(from);
+                yield break;
+            }
+            if (TryRivalGangPengNow()) yield break;
+            _match.ResolveClaim();
+        }
+
+        void RemoveLastRiverVisual(int seat)
+        {
+            if (seat < 0 || seat > 3 || _riverViews[seat].Count == 0) return;
+            var list = _riverViews[seat];
+            var view = list[list.Count - 1];
+            list.RemoveAt(list.Count - 1);
+            if (view) Destroy(view.gameObject);
+        }
+
+        bool CanSeatHu(int seat, int code)
+        {
+            if (_match == null || seat == _match.PendingFrom) return false;
+            var h = _match.Hands[seat];
+            if (h.CountOf(code) >= 4) return false;
+            h.Counts[code]++;
+            bool ok = HuChecker.CanHu(h.Counts, _rule.SevenPairsAllowed);
+            h.Counts[code]--;
+            return ok;
+        }
+
+        bool CanSeatPeng(int seat, int code)
+        {
+            if (_match == null || seat == _match.PendingFrom) return false;
+            return _match.Hands[seat].CountOf(code) >= 2;
+        }
+
+        bool CanSeatGang(int seat, int code)
+        {
+            if (_match == null || seat == _match.PendingFrom) return false;
+            return _match.Hands[seat].CountOf(code) >= 3;
+        }
+
+        // =====================================================================
+        // 胡牌 / 结算
+        // =====================================================================
+        void OnHuDeclared(int seat, List<FanItem> fans)
+        {
+            if (!_roundActive || _match == null) return;
+            _lastWinner = seat;
+            _lastSelfDraw = false;
+            _lastFans = fans;
+            if (toast) toast.Show(SeatNames[seat] + " 胡牌！", 1.4f);
+            if (audio) audio.Play("hu");
+            if (huVfx) huVfx.Play();
+            int total = FanCalculator.TotalFan(fans);
+            _match.SettleHu(seat, total);
+        }
+
+        void OnSettled()
+        {
+            if (!_roundActive) return;
+            if (discardButton) discardButton.interactable = false;
+            StartResultPending(0.62f);
+        }
+
+        void StartResultPending(float delay)
+        {
+            if (_resultShown || _resultPending) return;
+            _resultPending = true;
+            StartCoroutine(ResultFlow(delay));
+        }
+
+        IEnumerator ResultFlow(float delay)
+        {
+            yield return new WaitForSeconds(delay);
+            _resultPending = false;
+            ShowResult();
+        }
+
+        void ShowResult()
+        {
+            if (_resultShown || _match == null) return;
+            _resultShown = true;
+            _roundActive = false;
+            if (claimBar) claimBar.Hide(true);
+            if (discardButton) discardButton.interactable = false;
+            if (handView) handView.gameObject.SetActive(false);
+            if (wallText) wallText.text = "余牌 " + _match.WallRemaining;
+            if (turnText) turnText.text = "本局结束";
+
+            string title;
+            string subtitle;
+            string fansText = "";
+            if (_lastWinner >= 0)
+            {
+                title = _lastSelfDraw ? "自  摸" : "胡  牌";
+                subtitle = SeatNames[_lastWinner] + (_lastSelfDraw ? " 自摸" : " 点炮胡");
+                int totalFan = _lastFans != null ? FanCalculator.TotalFan(_lastFans) : 0;
+                if (_lastFans != null && _lastFans.Count > 0)
+                {
+                    for (int i = 0; i < _lastFans.Count; i++)
+                        fansText += _lastFans[i].Name + "   +" + _lastFans[i].Fan + "\n";
+                }
+                else fansText = "平胡\n";
+                fansText += "\n合计  " + totalFan + " 番";
+            }
+            else
+            {
+                title = "流  局";
+                subtitle = "牌墙已摸完，本局无人胡牌";
+                fansText = "牌墙余 0\n\n下一局重新开始";
+            }
+
+            string scores = "";
+            for (int i = 0; i < 4; i++)
+            {
+                int sc = _match.Scores[i];
+                string col = sc >= 0 ? "#E8C77A" : "#D96A5A";
+                scores += SeatNames[i] + "   <color=" + col + ">" + (sc > 0 ? "+" : "") + sc + "</color>\n";
+            }
+
+            if (resultPanel) resultPanel.Show(title, subtitle, fansText, scores, _lastWinner >= 0);
+            TTMJStats.Record(_match.Scores[0]);
+            if (audio) audio.Play(_lastWinner >= 0 ? "win" : "lose");
+        }
+
+        void RestartRound()
+        {
+            if (_match != null && _match.State == MatchState.Discard && _roundActive)
+            {
+                // 局中重开允许，直接清台
+            }
+            if (resultPanel) resultPanel.Hide(true);
+            if (lobbyGroup) lobbyGroup.gameObject.SetActive(false);
+            StartRound();
+        }
+
+        void ShowLobby()
+        {
+            if (GameSession.UseSceneFlow)
+            {
+                if (audio) audio.Play("whoosh");
+                SceneManager.LoadScene("Lobby");
+                return;
+            }
+            StopAllCoroutines();
+            Unsubscribe();
+            _roundActive = false;
+            _resultShown = false;
+            _resultPending = false;
+            ClearTable();
+            if (discardButton) discardButton.interactable = false;
+            if (handView) handView.gameObject.SetActive(false);
+            if (resultPanel) resultPanel.Hide(true);
+            if (claimBar) claimBar.Hide(true);
+            if (rulesRoot) rulesRoot.SetActive(false);
+            if (lobbyGroup)
+            {
+                lobbyGroup.gameObject.SetActive(true);
+                lobbyGroup.DOKill();
+                lobbyGroup.alpha = 1f;
+            }
+            if (startButton) startButton.interactable = true;
+            if (turnText) turnText.text = "点击「开始游戏」";
+            if (wallText) wallText.text = "余牌 136";
+            if (timerFill) timerFill.fillAmount = 1f;
+            RefreshOpponents(false);
+        }
+
+        void ShowLobbyImmediate()
+        {
+            if (lobbyGroup)
+            {
+                lobbyGroup.gameObject.SetActive(true);
+                lobbyGroup.alpha = 1f;
+            }
+            if (resultPanel) resultPanel.Hide(true);
+            if (claimBar) claimBar.Hide(true);
+            if (handView) handView.gameObject.SetActive(false);
+            if (rulesRoot) rulesRoot.SetActive(false);
+            if (startButton) startButton.interactable = true;
+        }
+
+        void ShowRules()
+        {
+            if (rulesRoot) rulesRoot.SetActive(true);
+            if (audio) audio.Play("click");
+        }
+
+        void HideRules()
+        {
+            if (rulesRoot) rulesRoot.SetActive(false);
+            if (audio) audio.Play("click");
+        }
+
+        // 听牌提示：只读取当前手牌，不改变对局状态
+        void ShowTing()
+        {
+            if (_match == null || _match.Hands[0] == null || !_roundActive) return;
+            var outs = TingCalculator.GetTing(_match.Hands[0].Counts, _rule.SevenPairsAllowed);
+            if (outs.Count == 0)
+            {
+                if (toast) toast.Show("当前未听牌", 1.4f);
+                return;
+            }
+            var names = new List<string>(outs.Count);
+            for (int i = 0; i < outs.Count; i++)
+                names.Add(new MahjongTile((byte)outs[i]).Display);
+            if (toast) toast.Show("听：" + string.Join(" ", names.ToArray()), 2.2f);
+        }
+
+        // 分享入口先保留，等接入抖音侧边栏/录屏能力再替换
+        void ShareResult()
+        {
+            if (toast) toast.Show("演示版分享入口，后续接入抖音侧边栏", 1.8f);
+        }
+
+        // =====================================================================
+        // 视图刷新
+        // =====================================================================
+        void RefreshOpponents(bool deal)
+        {
+            if (_match == null) return;
+            for (int s = 1; s < 4; s++)
+            {
+                if (!opponentHands[s]) continue;
+                opponentHands[s].SetCount(_match.Hands[s].Total);
+                if (deal) opponentHands[s].PlayDeal(0.08f);
+            }
+        }
+
+        void RefreshSeats()
+        {
+            if (_match == null) return;
+            for (int s = 0; s < 4; s++)
+            {
+                if (!seats[s]) continue;
+                var hand = _match.Hands[s];
+                string ding = hand.HasDingque ? "缺" + SuitName(hand.MissSuit) : "未定缺";
+                string meldTag = hand.Melds.Count > 0 ? " · 露" + hand.Melds.Count : "";
+                seats[s].SetStatus(hand.Total + " 张 · " + ding + meldTag);
+                seats[s].SetScore(_match.Scores[s], false);
+                seats[s].SetDealer(s == _match.DealerSeat);
+                seats[s].SetTurn(_match.State == MatchState.Discard && _match.CurrentSeat == s);
+            }
+        }
+
+        void RefreshMelds()
+        {
+            if (_match == null) return;
+            for (int s = 0; s < 4; s++)
+            {
+                var melds = _match.Hands[s].Melds;
+                int totalTiles = 0;
+                for (int m = 0; m < melds.Count; m++) totalTiles += melds[m].Ids.Length;
+                int sig = melds.Count * 1000 + totalTiles;
+
+                // 对手副露只显示在座位状态中（“露N”），桌面只保留自己的副露，避免多组牌列挤压牌河。
+                if (s != 0)
+                {
+                    if (_meldViews[s].Count > 0)
+                    {
+                        for (int i = 0; i < _meldViews[s].Count; i++)
+                            if (_meldViews[s][i]) Destroy(_meldViews[s][i].gameObject);
+                        _meldViews[s].Clear();
+                    }
+                    _meldSig[s] = sig;
+                    continue;
+                }
+
+                if (melds.Count == 0)
+                {
+                    if (_meldViews[s].Count > 0)
+                    {
+                        for (int i = 0; i < _meldViews[s].Count; i++)
+                            if (_meldViews[s][i]) Destroy(_meldViews[s][i].gameObject);
+                        _meldViews[s].Clear();
+                    }
+                    _meldSig[s] = 0;
+                    continue;
+                }
+                if (sig == _meldSig[s] && _meldViews[s].Count > 0) continue;
+                _meldSig[s] = sig;
+
+                for (int i = 0; i < _meldViews[s].Count; i++)
+                    if (_meldViews[s][i]) Destroy(_meldViews[s][i].gameObject);
+                _meldViews[s].Clear();
+
+                if (!meldRoots[s] || !riverTilePrefab) continue;
+
+                for (int m = 0; m < melds.Count; m++)
+                {
+                    // 副露按 2×2 分组排布，避免多家多组副露时牌列冲出台面。
+                    int groupRow = m / 2;
+                    int groupCol = m % 2;
+                    for (int k = 0; k < melds[m].Ids.Length; k++)
+                    {
+                        var view = Instantiate(riverTilePrefab, meldRoots[s]);
+                        view.Bind(melds[m].Ids[k], tileLibrary, true);
+                        view.SetInteractable(false);
+                        var rt = view.Rect;
+                        rt.sizeDelta = new Vector2(42f, 58f);
+                        rt.localScale = Vector3.one * 0.52f;
+                        rt.localRotation = Quaternion.identity;
+                        rt.anchoredPosition = new Vector2(-96f + groupCol * 150f + k * 44f, 34f - groupRow * 62f);
+                        _meldViews[s].Add(view);
+                    }
+                }
+            }
+        }
+
+        void UpdateHud()
+        {
+            if (_match == null) return;
+            if (wallText) wallText.text = "余牌 " + _match.WallRemaining;
+            if (roundText) roundText.text = "第 " + _roundNo + " 局";
+            if (modeText) modeText.text = _modeTitle + " · 单机 1v3";
+            if (autoText) autoText.text = _autoPlayer ? "托管：开" : "托管：关";
+
+            float limit = _match.State == MatchState.Claim ? _rule.ClaimSeconds : _rule.DiscardSeconds;
+            float left = Mathf.Max(0f, limit - _match.Timer);
+            if (timerFill)
+            {
+                timerFill.fillAmount = Mathf.Clamp01(left / Mathf.Max(0.01f, limit));
+                timerFill.color = Color.Lerp(new Color(0.88f, 0.30f, 0.26f), new Color(0.88f, 0.72f, 0.34f),
+                    Mathf.Clamp01(left / Mathf.Max(0.01f, limit)));
+            }
+
+            if (!turnText) return;
+            if (_match.State == MatchState.Discard)
+            {
+                if (_match.CurrentSeat == 0)
+                {
+                    if (_autoPlayer) turnText.text = "托管出牌…";
+                    else turnText.text = "轮到你出牌   " + Mathf.CeilToInt(left) + "s";
+                    turnText.color = left <= 5f ? new Color(0.96f, 0.46f, 0.36f) : new Color(0.88f, 0.74f, 0.38f);
+                }
+                else
+                {
+                    turnText.text = SeatNames[_match.CurrentSeat] + " 思考中…";
+                    turnText.color = new Color(0.62f, 0.70f, 0.66f);
+                }
+            }
+            else if (_match.State == MatchState.Claim)
+            {
+                turnText.text = "等待鸣牌判定…";
+                turnText.color = new Color(0.88f, 0.74f, 0.38f);
+            }
+            else if (_match.State == MatchState.Dingque)
+            {
+                turnText.text = "自动定缺中…";
+                turnText.color = new Color(0.62f, 0.70f, 0.66f);
+            }
+            else if (_match.State == MatchState.Settle)
+            {
+                turnText.text = "本局结束";
+                turnText.color = new Color(0.88f, 0.74f, 0.38f);
+            }
+        }
+
+        // =====================================================================
+        // 输入
+        // =====================================================================
+        void OnHandTileClicked(TileView tile)
+        {
+            if (_match == null || _match.State != MatchState.Discard || _match.CurrentSeat != 0 || _autoPlayer) return;
+            if (handView) handView.Select(tile);
+            if (audio) audio.Play("tap", 0.8f);
+        }
+
+        void TryDiscardSelected()
+        {
+            if (_match == null || _match.State != MatchState.Discard || _match.CurrentSeat != 0) return;
+            if (_autoPlayer) { if (toast) toast.Show("托管中，AI 正在出牌", 1f); return; }
+            int id = handView ? handView.SelectedTileId : -1;
+            if (id < 0) { if (toast) toast.Show("先点一张牌", 0.8f); return; }
+            if (_match.Discard(0, id))
+            {
+                if (handView) handView.ClearSelection();
+                if (discardButton) discardButton.interactable = false;
+            }
+        }
+
+        void ToggleAuto()
+        {
+            _autoPlayer = !_autoPlayer;
+            if (autoText) autoText.text = _autoPlayer ? "托管：开" : "托管：关";
+            if (toast) toast.Show(_autoPlayer ? "托管已开启" : "托管已关闭", 1.1f);
+            if (_autoPlayer && _match != null && _match.State == MatchState.Discard && _match.CurrentSeat == 0)
+            {
+                if (_aiCo != null) StopCoroutine(_aiCo);
+                _aiCo = StartCoroutine(AIDiscardFlow(0, 0.3f));
+            }
+        }
+    }
+}
+// ============================================================
+// File: View/TTMJInputDiagnostics.cs
+// ============================================================
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.EventSystems;
+
+namespace TTMJ.View
+{
+    /// <summary>临时诊断：记录鼠标坐标与实际命中的 UI 元素，用于排查高 DPI 下的点击偏移。</summary>
+    public class TTMJInputDiagnostics : MonoBehaviour
+    {
+        readonly List<RaycastResult> hits = new List<RaycastResult>();
+
+        void Update()
+        {
+            if (!Input.GetMouseButtonDown(0)) return;
+            var es = EventSystem.current;
+            if (es == null)
+            {
+                Debug.Log("[TTMJ][Input] EventSystem.current == null");
+                return;
+            }
+
+            var ped = new PointerEventData(es) { position = Input.mousePosition };
+            hits.Clear();
+            es.RaycastAll(ped, hits);
+            string top = "none";
+            if (hits.Count > 0)
+            {
+                var g = hits[0].gameObject;
+                top = g.name + " <- " + (g.transform.parent != null ? g.transform.parent.name : "root");
+            }
+            Debug.Log(string.Format("[TTMJ][Input] screen={0}x{1} mouse={2} dpi={3} hits={4} top={5}",
+                Screen.width, Screen.height, Input.mousePosition, Screen.dpi, hits.Count, top));
+        }
+    }
+}
+// ============================================================
+// File: View/TTMJModeCatalog.cs
+// ============================================================
+// TTMJModeCatalog.cs —— 玩法目录 / 全局会话 / 本地战绩
+using System;
+using UnityEngine;
+using TTMJ.Config;
+
+namespace TTMJ.View
+{
+    [Serializable]
+    public struct ModeInfo
+    {
+        public string id;
+        public string title;
+        public string subtitle;
+        public string tag;
+        public string mark;
+
+        public ModeInfo(string id, string title, string subtitle, string tag, string mark)
+        {
+            this.id = id; this.title = title; this.subtitle = subtitle; this.tag = tag; this.mark = mark;
+        }
+    }
+
+    public static class TTMJModeCatalog
+    {
+        public static readonly ModeInfo[] All =
+        {
+            new ModeInfo("blood", "血战到底", "经典四人 · 定缺 · 血战到底", "经典", "萬"),
+            new ModeInfo("fast", "极速血战", "8 秒出牌 · 快节奏高刺激", "极速", "快"),
+            new ModeInfo("practice", "新手练习", "45 秒思考 · 低底分 · 轻松上手", "练习", "学"),
+            new ModeInfo("high", "高倍血战", "底分 10000 · 一把翻盘", "高倍", "金")
+        };
+
+        public static ModeInfo Get(string id)
+        {
+            for (int i = 0; i < All.Length; i++) if (All[i].id == id) return All[i];
+            return All[0];
+        }
+
+        public static string SelectedId
+        {
+            get
+            {
+                string v = PlayerPrefs.GetString("TTMJ.Mode", "blood");
+                for (int i = 0; i < All.Length; i++) if (All[i].id == v) return v;
+                return "blood";
+            }
+            set
+            {
+                PlayerPrefs.SetString("TTMJ.Mode", value);
+                PlayerPrefs.Save();
+            }
+        }
+
+        public static RuleSetAsset LoadRule()
+        {
+            var asset = Resources.Load<RuleSetAsset>("RuleSet_" + SelectedId);
+            if (asset == null) asset = Resources.Load<RuleSetAsset>("RuleSet_blood");
+            return asset;
+        }
+    }
+
+    public static class GameSession
+    {
+        public static bool AutoStart;
+        public static bool UseSceneFlow = true;
+    }
+
+    public static class TTMJStats
+    {
+        public static int Games
+        {
+            get { return PlayerPrefs.GetInt("TTMJ.Stats.Games", 0); }
+        }
+
+        public static int Best
+        {
+            get { return PlayerPrefs.GetInt("TTMJ.Stats.Best", 0); }
+        }
+
+        public static int Last
+        {
+            get { return PlayerPrefs.GetInt("TTMJ.Stats.Last", 0); }
+        }
+
+        public static void Record(int score)
+        {
+            PlayerPrefs.SetInt("TTMJ.Stats.Games", Games + 1);
+            PlayerPrefs.SetInt("TTMJ.Stats.Last", score);
+            if (score > Best) PlayerPrefs.SetInt("TTMJ.Stats.Best", score);
+            PlayerPrefs.Save();
+        }
+
+        public static void Reset()
+        {
+            PlayerPrefs.DeleteKey("TTMJ.Stats.Games");
+            PlayerPrefs.DeleteKey("TTMJ.Stats.Best");
+            PlayerPrefs.DeleteKey("TTMJ.Stats.Last");
+            PlayerPrefs.Save();
+        }
+    }
+}
+// ============================================================
+// File: View/UIButtonFX.cs
+// ============================================================
+// UIButtonFX.cs —— 按钮悬停/按下/点击反馈，统一走 DOTween，不依赖 Animator Controller
+using DG.Tweening;
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.UI;
+
+namespace TTMJ.View
+{
+    public class UIButtonFX : MonoBehaviour, IPointerEnterHandler, IPointerExitHandler,
+        IPointerDownHandler, IPointerUpHandler, IPointerClickHandler
+    {
+        public Graphic glow;
+        public float hoverScale = 1.04f;
+        public float pressScale = 0.96f;
+
+        Button _button;
+        Vector3 _baseScale;
+        bool _hover;
+
+        void Awake()
+        {
+            _button = GetComponent<Button>();
+            _baseScale = transform.localScale;
+        }
+
+        bool CanInteract()
+        {
+            return !_button || _button.IsInteractable();
+        }
+
+        public void OnPointerEnter(PointerEventData eventData)
+        {
+            if (!CanInteract()) return;
+            _hover = true;
+            transform.DOKill();
+            transform.DOScale(_baseScale * hoverScale, 0.12f).SetEase(Ease.OutQuad).SetLink(gameObject);
+            if (glow) glow.DOFade(0.35f, 0.12f).SetLink(gameObject);
+        }
+
+        public void OnPointerExit(PointerEventData eventData)
+        {
+            _hover = false;
+            transform.DOKill();
+            transform.DOScale(_baseScale, 0.1f).SetEase(Ease.OutQuad).SetLink(gameObject);
+            if (glow) glow.DOFade(0f, 0.1f).SetLink(gameObject);
+        }
+
+        public void OnPointerDown(PointerEventData eventData)
+        {
+            if (!CanInteract()) return;
+            transform.DOKill();
+            transform.DOScale(_baseScale * pressScale, 0.07f).SetEase(Ease.OutQuad).SetLink(gameObject);
+        }
+
+        public void OnPointerUp(PointerEventData eventData)
+        {
+            if (!CanInteract()) return;
+            transform.DOKill();
+            transform.DOScale(_baseScale * (_hover ? hoverScale : 1f), 0.1f).SetEase(Ease.OutBack).SetLink(gameObject);
+        }
+
+        public void OnPointerClick(PointerEventData eventData)
+        {
+            if (!CanInteract()) return;
+            var audio = GetComponentInParent<TTMJAudio>();
+            if (audio) audio.Play("click");
+        }
+    }
+}
+// ============================================================
+// File: View/UIIdleFloat.cs
+// ============================================================
+// UIIdleFloat.cs —— 标题/徽章/悬浮牌的呼吸与漂浮
+using DG.Tweening;
+using UnityEngine;
+
+namespace TTMJ.View
+{
+    public class UIIdleFloat : MonoBehaviour
+    {
+        public float amplitude = 8f;
+        public float duration = 2.4f;
+        public float delay = 0f;
+        public float rotateAmplitude = 0f;
+
+        void Start()
+        {
+            var rt = transform as RectTransform;
+            if (!rt) return;
+            float baseY = rt.anchoredPosition.y;
+            var seq = DOTween.Sequence().SetLink(gameObject);
+            seq.AppendInterval(delay);
+            seq.Append(rt.DOAnchorPosY(baseY + amplitude, duration).SetEase(Ease.InOutSine))
+               .Append(rt.DOAnchorPosY(baseY, duration).SetEase(Ease.InOutSine))
+               .SetLoops(-1, LoopType.Restart);
+            if (Mathf.Abs(rotateAmplitude) > 0.01f)
+            {
+                float baseRot = rt.localEulerAngles.z;
+                rt.DORotate(new Vector3(0f, 0f, baseRot + rotateAmplitude), duration * 1.4f)
+                    .SetLoops(-1, LoopType.Yoyo).SetEase(Ease.InOutSine).SetLink(gameObject);
+            }
+        }
+    }
+}
+// ============================================================
+// File: View/UIParticleFx.cs
+// ============================================================
+// UIParticleFx.cs —— 轻量 UI 粒子：全部由 Image 粒子池驱动，不依赖 ParticleSystem 的排序层
+// 用于：大厅金色尘埃、出牌涟漪、碰杠火花、胡牌金雨。对象池复用，单次爆发上限可控。
+using System.Collections.Generic;
+using DG.Tweening;
+using UnityEngine;
+using UnityEngine.UI;
+
+namespace TTMJ.View
+{
+    public class UIParticleFx : MonoBehaviour
+    {
+        public static bool GlobalEnabled = true;
+
+        [Header("粒子资源")]
+        public RectTransform particleRoot;
+        public Image particlePrefab;
+        public GameObject particleTemplate;
+        public Sprite dotSprite;
+        public Sprite starSprite;
+        public int maxParticles = 90;
+        public bool autoAmbient = false;
+
+        readonly List<Image> _active = new List<Image>(90);
+        readonly List<Image> _pool = new List<Image>(90);
+        float _ambientTimer;
+
+        void Awake()
+        {
+            if (!particleRoot) particleRoot = transform as RectTransform;
+        }
+
+        void Update()
+        {
+            if (!GlobalEnabled) return;
+            if (autoAmbient && particleRoot)
+                AmbientTick(Time.deltaTime, particleRoot);
+        }
+
+        public void Burst(Vector2 center, int count, Color color, float radius = 110f, bool star = true)
+        {
+            if (!GlobalEnabled) return;
+            if (!particleRoot) return;
+            int n = Mathf.Min(count, maxParticles - _active.Count);
+            for (int i = 0; i < n; i++)
+            {
+                var img = Get();
+                if (!img) continue;
+                var rt = img.rectTransform;
+                rt.DOKill();
+                img.DOKill();
+                img.sprite = star && starSprite ? starSprite : dotSprite;
+                img.color = color;
+                float size = UnityEngine.Random.Range(10f, 24f);
+                rt.sizeDelta = new Vector2(size, size);
+                rt.anchoredPosition = center + UnityEngine.Random.insideUnitCircle * radius * 0.25f;
+                rt.localScale = Vector3.one * UnityEngine.Random.Range(0.6f, 1.1f);
+                rt.localRotation = Quaternion.Euler(0f, 0f, UnityEngine.Random.Range(0f, 360f));
+
+                Vector2 dir = UnityEngine.Random.insideUnitCircle.normalized;
+                Vector2 target = center + dir * UnityEngine.Random.Range(radius * 0.45f, radius);
+                float dur = UnityEngine.Random.Range(0.55f, 1.15f);
+                var seq = DOTween.Sequence().SetLink(img.gameObject);
+                seq.Join(rt.DOAnchorPos(target, dur).SetEase(Ease.OutCubic));
+                seq.Join(rt.DOScale(0f, dur).SetEase(Ease.InQuad));
+                seq.Join(img.DOFade(0f, dur).SetEase(Ease.InQuad));
+                seq.Join(rt.DORotate(new Vector3(0f, 0f, UnityEngine.Random.Range(-180f, 180f)), dur));
+                seq.OnComplete(() => Recycle(img));
+            }
+        }
+
+        public void AmbientTick(float dt, RectTransform area)
+        {
+            if (!particleRoot || !area) return;
+            _ambientTimer += dt;
+            if (_ambientTimer < 0.22f) return;
+            _ambientTimer = 0f;
+            if (_active.Count >= maxParticles / 2) return;
+
+            var img = Get();
+            if (!img) return;
+            var rt = img.rectTransform;
+            rt.DOKill();
+            img.DOKill();
+            img.sprite = dotSprite;
+            img.color = new Color(0.92f, 0.78f, 0.42f, UnityEngine.Random.Range(0.22f, 0.55f));
+            float size = UnityEngine.Random.Range(6f, 14f);
+            rt.sizeDelta = new Vector2(size, size);
+            rt.anchoredPosition = new Vector2(UnityEngine.Random.Range(-800f, 800f), -420f);
+            rt.localScale = Vector3.one;
+            rt.localRotation = Quaternion.identity;
+
+            float dur = UnityEngine.Random.Range(4.5f, 7.0f);
+            var seq = DOTween.Sequence().SetLink(img.gameObject);
+            seq.Join(rt.DOAnchorPosY(430f, dur).SetEase(Ease.OutSine));
+            seq.Join(rt.DOAnchorPosX(rt.anchoredPosition.x + UnityEngine.Random.Range(-80f, 80f), dur).SetEase(Ease.InOutSine));
+            seq.Join(img.DOFade(0f, dur).SetEase(Ease.InQuad));
+            seq.OnComplete(() => Recycle(img));
+        }
+
+        Image Get()
+        {
+            Image img = null;
+            while (_pool.Count > 0)
+            {
+                img = _pool[_pool.Count - 1];
+                _pool.RemoveAt(_pool.Count - 1);
+                if (img) break;
+            }
+            if (!img)
+            {
+                if (particlePrefab)
+                {
+                    img = Instantiate(particlePrefab, particleRoot);
+                }
+                else if (particleTemplate)
+                {
+                    var go = Instantiate(particleTemplate, particleRoot);
+                    img = go ? go.GetComponentInChildren<Image>(true) : null;
+                }
+                if (!img)
+                {
+                    var go = new GameObject("Particle", typeof(RectTransform), typeof(Image));
+                    go.transform.SetParent(particleRoot, false);
+                    img = go.GetComponent<Image>();
+                    img.sprite = dotSprite;
+                }
+                img.raycastTarget = false;
+            }
+            img.gameObject.SetActive(true);
+            img.transform.SetParent(particleRoot, false);
+            _active.Add(img);
+            return img;
+        }
+
+        void Recycle(Image img)
+        {
+            if (!img) return;
+            _active.Remove(img);
+            img.gameObject.SetActive(false);
+            _pool.Add(img);
+        }
+
+        public void ClearAll()
+        {
+            for (int i = 0; i < _active.Count; i++)
+                if (_active[i]) _active[i].gameObject.SetActive(false);
+            for (int i = 0; i < _pool.Count; i++)
+                if (_pool[i]) _pool[i].gameObject.SetActive(false);
+            _active.Clear();
+            _pool.Clear();
+        }
+    }
+}
+// ============================================================
+// File: View/VFXHuView.cs
+// ============================================================
+// VFXHuView.cs —— 胡牌特写：朱砂金印砸下 + 金色环 + 金雨粒子
+using DG.Tweening;
+using UnityEngine;
+using UnityEngine.UI;
+
+namespace TTMJ.View
+{
+    public class VFXHuView : MonoBehaviour
+    {
+        public CanvasGroup group;
+        public Image seal;
+        public Image ring;
+        public UIParticleFx particles;
+
+        Sequence _seq;
+
+        void Awake()
+        {
+            if (group) group.alpha = 0f;
+        }
+
+        public void Play()
+        {
+            gameObject.SetActive(true);
+            if (_seq != null) _seq.Kill();
+            if (group) group.alpha = 0f;
+            if (seal)
+            {
+                seal.gameObject.SetActive(true);
+                seal.rectTransform.localScale = Vector3.one * 0.58f;
+                seal.rectTransform.localRotation = Quaternion.Euler(0f, 0f, 6f);
+                Color c = seal.color; c.a = 0f; seal.color = c;
+            }
+            if (ring)
+            {
+                ring.gameObject.SetActive(true);
+                ring.rectTransform.localScale = Vector3.one * 0.7f;
+                Color c = ring.color; c.a = 0f; ring.color = c;
+            }
+
+            _seq = DOTween.Sequence().SetLink(gameObject);
+            if (group) _seq.Append(group.DOFade(1f, 0.12f));
+            if (seal)
+            {
+                _seq.Join(seal.DOFade(1f, 0.16f).SetEase(Ease.OutQuad));
+                _seq.Join(seal.rectTransform.DOScale(1f, 0.5f).SetEase(Ease.OutQuint));
+                _seq.Join(seal.rectTransform.DORotate(Vector3.zero, 0.45f).SetEase(Ease.OutBack));
+            }
+            if (ring)
+            {
+                _seq.Join(ring.DOFade(0.55f, 0.25f));
+                _seq.Join(ring.rectTransform.DOScale(1.12f, 0.7f).SetEase(Ease.OutCubic));
+            }
+            if (particles)
+            {
+                particles.Burst(Vector2.zero, 72, new Color(1f, 0.78f, 0.30f, 1f), 300f, true);
+                particles.Burst(new Vector2(0f, 80f), 36, new Color(1f, 0.42f, 0.18f, 1f), 220f, false);
+            }
+            _seq.AppendInterval(0.7f);
+            if (group) _seq.Append(group.DOFade(0f, 0.35f));
+            if (seal) _seq.Join(seal.rectTransform.DOScale(1.08f, 0.35f).SetEase(Ease.InQuad));
+            _seq.OnComplete(() =>
+            {
+                gameObject.SetActive(false);
+                if (seal) seal.gameObject.SetActive(false);
+                if (ring) ring.gameObject.SetActive(false);
+            });
+        }
+    }
+}

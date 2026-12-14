@@ -1,0 +1,79 @@
+# ==========================================================
+# TTMJ · 国潮麻将（抖音小游戏 / 团结引擎）
+# ==========================================================
+
+# ---------- Unity / 团结引擎 生成目录 ----------
+[Ll]ibrary/
+[Tt]emp/
+[Oo]bj/
+[Bb]in/
+[Bb]uild/
+[Bb]uilds/
+[Ll]ogs/
+[Uu]ser[Ss]ettings/
+[Mm]emoryCaptures/
+[Rr]ecordings/
+
+# Unity 自动生成的工程文件
+*.csproj
+*.unityproj
+*.sln
+*.suo
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+sysinfo.txt
+
+# ---------- IDE ----------
+.vs/
+.vscode/
+.idea/
+.consulo/
+*.DotSettings.user
+
+# ---------- 构建产物 ----------
+*.apk
+*.aab
+*.ipa
+*.unitypackage
+*.wasm
+*.data.unityweb
+Builds/
+Build_*.log
+
+# ---------- 第三方私有 SDK（不得公开分发） ----------
+# 字节 TTSDK v6.9.7：含编译好的 ttsdk.dll，无开源 LICENSE。
+# 本地文件保留，只是不进公开仓库；clone 后按官方文档重装即可。
+TTMJ Project/Packages/com.bytedance.starksdk/
+
+# ---------- AI 工具本地缓存（体积大、可重建） ----------
+.codely-cli/
+.codely.packages/
+.codely/
+
+# ---------- 日志 ----------
+*.log
+*.pidb.meta
+*.pdb.meta
+crashlytics-build.properties
+
+# ---------- 系统 ----------
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- 本项目临时 ----------
+__pycache__/
+Docs/build/__pycache__/
+preview_*.png
+
+# ==========================================================
+# 注意：*.meta 文件必须提交！删掉会让 Unity 重新生成 GUID，
+# 导致场景/预制体引用全部丢失。
+# ==========================================================

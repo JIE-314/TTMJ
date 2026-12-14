@@ -1,0 +1,20 @@
+{
+  "appid": "",
+  "projectname": "国潮麻将",
+  "unity": {
+    "build": {
+      "webgl": "D:\\UnityPro\\TTMJ Project\\Builds\\Douyin\\webgl_package-20261120_183830.zip",
+      "native": {
+        "il2cpp": "",
+        "apk": "",
+        "fullApk": ""
+      },
+      "instantGame": ""
+    },
+    "publishType": "AndroidNativeOnly",
+    "starkSdkVersion": "Without StarkSDK",
+    "unityToolsVersion": "",
+    "unityEngineVersion": "2022.3.62t18",
+    "arch": ""
+  }
+}
