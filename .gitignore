@@ -82,6 +82,8 @@ desktop.ini
 /ProjectSettings/
 
 # ---------- 本项目临时 ----------
+# 例外：Core 自检工程是手写的，必须入库（不能被上面的 *.csproj 挡掉）
+!Docs/build/coretest/*.csproj
 __pycache__/
 Docs/build/__pycache__/
 preview_*.png

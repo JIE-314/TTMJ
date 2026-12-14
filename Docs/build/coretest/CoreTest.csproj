@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>disable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\..\Assets\Mahjong\Scripts\Core\*.cs" />
+    <Compile Include="..\..\..\Assets\Mahjong\Scripts\AI\*.cs" />
+    <Compile Include="Program.cs" />
+  </ItemGroup>
+</Project>
