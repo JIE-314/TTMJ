@@ -7,8 +7,13 @@
 [Tt]emp/
 [Oo]bj/
 [Bb]in/
-[Bb]uild/
-[Bb]uilds/
+# 构建输出只锚定 Unity 工程根目录！
+# 不能写 [Bb]uild/ —— 那会误吞 Docs/build（原型构建脚本）和
+# Packages/com.coplaydev.unity-mcp/Editor/Tools/Build（包源码）。
+/TTMJ Project/Build/
+/TTMJ Project/Builds/
+/Build/
+/Builds/
 [Ll]ogs/
 [Uu]ser[Ss]ettings/
 [Mm]emoryCaptures/
@@ -67,6 +72,14 @@ crashlytics-build.properties
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# ---------- 早期脚手架（已被 TTMJ Project/ 完整包含） ----------
+# 这三处是「本机无 Unity」阶段做的方案脚手架，Assets/Mahjong 与
+# TTMJ Project/Assets/Mahjong 是严格子集关系（0 个独有文件）。
+# 文件保留在本地，只是不进仓库，避免同一个东西出现两份。
+/Assets/
+/Packages/
+/ProjectSettings/
 
 # ---------- 本项目临时 ----------
 __pycache__/

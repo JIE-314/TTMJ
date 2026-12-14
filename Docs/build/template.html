@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>麻将游戏 · 界面原型与说明</title>
+<style>
+/*__STYLE__*/
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div>
+      <h1>麻将游戏 · <i>界面原型与说明</i></h1>
+      <div class="sub">
+        抖音竞品拆解 → Unity 框架 → 34 张牌面素材 → 可点击原型。左侧为可交互界面，右侧是该页面的元素、规则与实现要点；
+        点「全部页面」可查看完整信息架构，点「Unity 框架」进入架构白板。
+      </div>
+    </div>
+    <div class="tool">
+      <button id="btnOri">转屏</button>
+      <button id="btnHome">回大厅</button>
+      <button id="btnIndex">全部页面</button>
+      <button class="primary" id="btnFw">Unity 框架</button>
+    </div>
+  </div>
+  <div class="crumbs" id="crumbs"></div>
+  <main class="stage-wrap">
+    <div class="stage">
+      <div class="phone" id="phone"><div class="notch"></div><div class="screen" id="screen"></div></div>
+      <div class="board" id="board"></div>
+      <div class="hint">原型可交互：点牌 / 点按钮 / 点索引都能跳转；「转屏」切换对局的横竖屏布局</div>
+    </div>
+    <div class="doc" id="doc"></div>
+  </main>
+</div>
+
+<div class="mask" id="mask">
+  <div class="modal">
+    <div class="mhead"><h3>全部页面 · 信息架构</h3><button class="close" id="btnClose">关闭</button></div>
+    <div class="indexgrid" id="indexBody"></div>
+  </div>
+</div>
+
+<script>
+/*__APP__*/
+</script>
+<script>
+/* ---------- 事件 ---------- */
+document.addEventListener('click', e => {
+  const t = e.target.closest('[data-go],[data-tab],[data-back],[data-act],[data-crumb]');
+  if (!t) return;
+  if (t.dataset.tab) {
+    const idx = t.dataset.tab.indexOf(':');
+    S[t.dataset.tab.slice(0, idx)] = t.dataset.tab.slice(idx + 1);
+    render();
+    return;
+  }
+  if (t.dataset.act) {
+    const a = t.dataset.act;
+    if (a.indexOf('toast:') === 0) showToast(a.slice(6));
+    return;
+  }
+  if (t.hasAttribute('data-back')) { back(); return; }
+  if (t.dataset.go) { go(t.dataset.go); return; }
+  if (t.dataset.crumb) { const v = t.dataset.crumb; if (v !== S.view) go(v); return; }
+});
+
+document.getElementById('btnHome').onclick = () => go('home');
+document.getElementById('btnIndex').onclick = () => { buildIndex(); document.getElementById('mask').classList.add('show'); };
+document.getElementById('btnClose').onclick = () => document.getElementById('mask').classList.remove('show');
+document.getElementById('mask').addEventListener('click', e => {
+  if (e.target.id === 'mask') e.currentTarget.classList.remove('show');
+});
+document.getElementById('btnFw').onclick = () => go('fwOverview');
+document.getElementById('btnOri').onclick = () => {
+  S.land = !S.land;
+  render();
+};
+
+/* ---------- 支持 #页面名 直接打开（便于分享与验收） ---------- */
+(function bootFromHash() {
+  const h = decodeURIComponent((location.hash || '').replace('#', ''));
+  if (h && (SCREENS[h] || WIDE.has(h))) {
+    S.view = h;
+    if (GAME_VIEWS.has(h)) S.land = true;
+  }
+})();
+
+render();
+</script>
+</body>
+</html>

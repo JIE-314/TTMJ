@@ -26,25 +26,30 @@
 TTMJ/
 ├─ 麻将游戏界面原型与说明.html   主交付：可点击原型 + 说明
 ├─ 00_竞品调研.md / 01_Unity框架说明.md
-├─ Assets/Mahjong/
-│  ├─ Scripts/{Core,Config,AI,Net,View,Services}
-│  ├─ Art/{Tiles,UI,Refs}
-│  └─ README.md                 10 分钟接入步骤
 ├─ Docs/
 │  ├─ 02~10_*.md              接入示例 / 技术选型 / 工程规范 / 表现层(DOTween) / 网络 / 性能 / 发行 / 排期 / 插件清单
 │  ├─ build/                    原型分片源文件 + 构建脚本
 │  └─ preview/                  预览截图
-├─ Packages/manifest.json
-├─ ProjectSettings/ProjectVersion.txt
-└─ .gitignore
+└─ TTMJ Project/                团结引擎 2022.3 工程（用 Unity Hub 打开这个目录）
+   ├─ Assets/Mahjong/
+   │  ├─ Scripts/{Core,Config,AI,Net,View,Services}
+   │  ├─ Art/{Tiles,UI,Refs}
+   │  └─ README.md              10 分钟接入步骤
+   ├─ Packages/                 manifest.json + 本地嵌入式包
+   └─ ProjectSettings/
 ```
+
+> **仓库说明**
+> - `TTMJ Project/Packages/com.bytedance.starksdk/`（字节 TTSDK v6.9.7，含 `ttsdk.dll`）属私有授权代码，**未随仓库分发**。clone 后按[官方接入文档](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/guide/game-engine/rd-to-SCgame/unity-game-access/sc_stark_sdk)装回即可编译。
+> - `Builds/`、`Library/`、`Temp/`、`Logs/`、`.codely-cli/` 等生成物不入库。
+> - `Assets/`、`Packages/`、`ProjectSettings/` 在仓库根目录**不存在**，那是早期方案脚手架，已被 `TTMJ Project/` 完整覆盖。
 
 ## 代码自检
 
 Core 层是纯 C#，可脱离 Unity 直接跑（本机已用 .NET 9 验证）：
 
 ```powershell
-cd "E:\Unity Project\TTMJ\Docs\build\coretest"
+cd "TTMJ Project"   # 或用 Unity Hub 直接打开该目录
 dotnet run
 # 15/15 通过：标准胡 / 七对 / 十三幺 / 单钓 / 向听 / 清一色 / 癞子胡 / 癞子七对 /
 # 癞子听牌 / 自摸守恒 / 封顶 / 点炮独付 / 整局推进 / 回放记录
@@ -53,7 +58,7 @@ dotnet run
 ## 重建原型
 
 ```powershell
-cd "E:\Unity Project\TTMJ\Docs\build"
+cd Docs/build
 python build_html.py     # 组装到根目录 HTML
 python extract.py        # 抽出 JS 到 _check.js，便于 node --check
 ```
